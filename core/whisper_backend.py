@@ -6,12 +6,51 @@ import gc
 import importlib
 import inspect
 import logging
+import subprocess
 import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
+
+if TYPE_CHECKING:
+    import numpy as np
+    from numpy.typing import NDArray
 
 logger = logging.getLogger(__name__)
+_WHISPER_RATE = 16000
+
+
+def resample_pcm_16khz(samples: NDArray[np.float32], rate: int) -> NDArray[np.float32]:
+    """파일 입력과 동일하게 FFmpeg로 16kHz를 맞춘다."""
+    import numpy as np
+
+    if rate == _WHISPER_RATE:
+        return samples
+    result = subprocess.run(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-v",
+            "error",
+            "-f",
+            "f32le",
+            "-ar",
+            str(rate),
+            "-ac",
+            "1",
+            "-i",
+            "pipe:0",
+            "-f",
+            "f32le",
+            "-ar",
+            str(_WHISPER_RATE),
+            "pipe:1",
+        ],
+        input=samples.astype("<f4", copy=False).tobytes(),
+        capture_output=True,
+        check=True,
+    )
+    return np.frombuffer(result.stdout, dtype="<f4")
 
 
 def _transcribe_recording_clips(
@@ -27,7 +66,7 @@ def _transcribe_recording_clips(
     segments: list[dict[str, Any]] = []
     language = kwargs.get("language", "ko")
     with sf.SoundFile(audio) as source:
-        if source.samplerate != 16000 or source.channels != 1:
+        if source.channels != 1:
             return transcribe(
                 audio, clip_timestamps=[clip_timestamps[0], clip_timestamps[-1]], **kwargs
             )
@@ -40,7 +79,7 @@ def _transcribe_recording_clips(
                 continue
             source.seek(start)
             data = source.read(stop - start, dtype="float32")
-            result = transcribe(data, **kwargs)
+            result = transcribe(resample_pcm_16khz(data, source.samplerate), **kwargs)
             offset = start / source.samplerate
             for segment in result.get("segments", []):
                 for timed in (segment, *(segment.get("words") or ())):

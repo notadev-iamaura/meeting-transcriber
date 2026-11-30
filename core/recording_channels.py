@@ -341,33 +341,41 @@ def _detect_recording_speech(path: Path, threshold: float) -> list[tuple[float, 
     import torch
     from silero_vad import get_speech_timestamps, load_silero_vad
 
+    from core.whisper_backend import resample_pcm_16khz
+
     model = load_silero_vad()  # 패키지 내부 JIT 가중치만 사용하며 다운로드하지 않는다.
     regions: list[tuple[float, float]] = []
     with sf.SoundFile(path) as audio:
         rate = audio.samplerate
-        if rate not in (8000, 16000) or audio.channels != 1:
-            raise ValueError("분리 음성 검사는 8/16kHz mono WAV가 필요합니다.")
+        if audio.channels != 1:
+            raise ValueError("분리 음성 검사는 mono WAV가 필요합니다.")
+        detector_rate = 8000 if rate == 8000 else 16000
         # 겹쳐 읽어 블록 경계에서 시작한 짧은 발화도 양쪽 문맥으로 검사한다.
         block_size, overlap = rate * 24, rate * 2
         offset = 0
         while offset < audio.frames:
             audio.seek(offset)
             samples = audio.read(block_size, dtype="float32")
+            stop = offset + len(samples)
+            if rate != detector_rate:
+                # 재전사는 변환 전 원본에서 채널을 추출하므로 블록마다 감지 속도를 맞춘다.
+                samples = resample_pcm_16khz(samples, rate).copy()
             with torch.inference_mode():
                 speech = get_speech_timestamps(
                     torch.from_numpy(samples),
                     model,
-                    sampling_rate=rate,
+                    sampling_rate=detector_rate,
                     threshold=threshold,
                     min_speech_duration_ms=64,
                     min_silence_duration_ms=300,
                     speech_pad_ms=450,
                 )
             for interval in speech:
-                left = (offset + interval["start"]) / rate
-                right = (offset + interval["end"]) / rate
-                regions.append((left, right))
-            if offset + len(samples) >= audio.frames:
+                left = offset / rate + interval["start"] / detector_rate
+                right = min(stop / rate, offset / rate + interval["end"] / detector_rate)
+                if left < right:
+                    regions.append((left, right))
+            if stop >= audio.frames:
                 break
             offset += block_size - overlap
     merged: list[tuple[float, float]] = []

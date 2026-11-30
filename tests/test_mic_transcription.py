@@ -31,6 +31,7 @@ from steps.corrector import CorrectedResult, CorrectedUtterance, correction_sour
 from steps.transcriber import (
     EmptyTranscriptError,
     LowVolumeAudioError,
+    Transcriber,
     TranscriptResult,
     TranscriptSegment,
 )
@@ -574,6 +575,96 @@ def test_coverage_uses_only_verified_speech_and_tolerates_timestamp_edges(env: A
         )
         == []
     )
+    rows = [{"start": 1, "end": 3}, {"start": 7, "end": 9.2}]
+    assert uncovered_mic_speech(((1, 10),), rows, settings) == [[3.35, 6.65]]
+    assert uncovered_mic_speech(((1, 10),), rows, settings, include_boundary_audio=True) == [
+        [3.0, 7.0]
+    ]
+
+
+async def test_verified_repeated_mic_responses_survive_transcription(
+    env: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """시간이 떨어진 실제 마이크 응답을 같은 문장이라는 이유로 지우지 않는다."""
+    speech = ((1, 3), (10, 12), (20, 22))
+    monkeypatch.setattr(
+        "core.pipeline.prepare_recording_track",
+        lambda path, *_args: PreparedRecordingTrack(path, (1, 22), -24, speech),
+    )
+    pipeline = PipelineManager(env.config, model_manager=ModelLoadManager())
+
+    async def transcribe(self: Transcriber, path: Path, **_kwargs: Any) -> TranscriptResult:
+        if path.name == "channel-0.wav":
+            segments = [
+                TranscriptSegment("네, 확인했습니다.", left + 0.1, right - 0.1)
+                for left, right in speech
+            ]
+        else:
+            segments = [TranscriptSegment("상대 발화", 3, 4)]
+        return TranscriptResult(segments, "응답", "ko", str(path))
+
+    monkeypatch.setattr(Transcriber, "transcribe", transcribe)
+    result = await pipeline._transcribe_recording_tracks(
+        env.audio,
+        pipeline._validate_input(env.audio),
+        selected_model=env.config.stt.model_name,
+        should_cancel=None,
+        mic_status_path=env.cp / "mic_transcription.json",
+    )
+    assert [row.start for row in result.segments if row.speaker == "나"] == [1.1, 10.1, 20.1]
+    assert (await request(env, "GET", "mic-transcription")).json()["status"] == "complete"
+
+
+@pytest.mark.parametrize("recognized", [True, False], ids=["recovered", "still-missing"])
+async def test_mic_retry_decodes_gaps_that_were_grouped_with_an_existing_edit(
+    env: Any, monkeypatch: pytest.MonkeyPatch, recognized: bool
+) -> None:
+    """기존 편집과 묶여 버린 발화를 별도로 인식하고 남은 공백은 다시 표시한다."""
+    old_row = dict(env.original["utterances"][0], speaker="나", start=1, end=3)
+    source = dict(env.original, utterances=env.original["utterances"] + [old_row])
+    atomic_write_json_pinned(env.source, source)
+    write_mic_status(env.cp / "mic_transcription.json", "partial", True)
+    speech = ((1, 8), (15, 17))
+    monkeypatch.setattr(
+        "core.mic_transcription.prepare_recording_track",
+        lambda path, *_args: PreparedRecordingTrack(path, (1, 17), -24, speech),
+    )
+    original_audio = env.audio.read_bytes()
+
+    async def transcribe(
+        path: Path, *, prepared_track: PreparedRecordingTrack, **_kwargs: Any
+    ) -> TranscriptResult:
+        if prepared_track.clip_timestamps == (1, 17):
+            segments = [TranscriptSegment("편집한 발화와 이어진 발화", 1, 8)]
+        else:
+            assert prepared_track.clip_timestamps == (3.0, 8.0, 15.0, 17.0)
+            if not recognized:
+                raise EmptyTranscriptError("의심 구간에 인식할 텍스트가 없음")
+            segments = [
+                TranscriptSegment("빠졌던 마이크 발화", 3.1, 8),
+                TranscriptSegment("별도의 응답", 15.1, 17),
+                TranscriptSegment("요청 구간 밖의 결과", 19, 20),
+            ]
+        return TranscriptResult(segments, "응답", "ko", str(path))
+
+    env.pipeline._transcribe_wav.side_effect = transcribe
+    assert (await request(env, "POST", "mic-transcription/retry")).status_code == 202
+    assert await env.worker._process_job(env.queue.get_job(env.job_id))
+    rows = read_source(env.config, env.mid)[1]["utterances"]
+    assert all(row in rows for row in source["utterances"])
+    assert [row["text"] for row in rows if row not in source["utterances"]] == (
+        ["빠졌던 마이크 발화", "별도의 응답"] if recognized else []
+    )
+    assert env.audio.read_bytes() == original_audio
+    state = (await request(env, "GET", "mic-transcription")).json()
+    if recognized:
+        assert state["status"] == "complete" and state["added_utterances"] == 2
+        env.reindex.assert_awaited_once()
+    else:
+        assert state["status"] == "partial"
+        assert state["uncovered_intervals"] == [[3.35, 8.0], [15.0, 17.0]]
+        assert state["no_new_speech"] and "인식하지 못했습니다" in state["message"]
+        env.reindex.assert_not_awaited()
 
 
 async def test_partial_retry_preserves_all_existing_rows_then_explicit_repeat_is_noop(

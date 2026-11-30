@@ -69,7 +69,7 @@ def filter_hallucinations(
     Args:
         segments: TranscriptSegment 리스트
         config: AppConfig 인스턴스 (hallucination_filter 설정 포함)
-        speech_intervals: 상대 트랙에서 확인한 개별 음성 구간(초)
+        speech_intervals: 분리 트랙에서 확인한 개별 음성 구간(초)
 
     Returns:
         (필터링된 세그먼트 리스트, 제거된 세그먼트 정보 리스트) 튜플
@@ -147,7 +147,7 @@ def _remove_cross_segment_repetitions(
     Args:
         segments: 세그먼트 리스트
         threshold: 연속 반복 임계값 (이 수 이상이면 제거)
-        speech_intervals: 시간순으로 분리된 상대 음성 구간
+        speech_intervals: 시간순으로 분리된 음성 구간
 
     Returns:
         (정리된 세그먼트 리스트, 제거된 세그먼트 정보 리스트) 튜플

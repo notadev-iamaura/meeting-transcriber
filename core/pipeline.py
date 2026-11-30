@@ -2013,7 +2013,7 @@ class PipelineManager:
         try:
             from steps.hallucination_filter import filter_hallucinations
 
-            if remote_recording_track and prepared_track is not None:
+            if prepared_track is not None:
                 filtered_segments, removed = filter_hallucinations(
                     result.segments, self._config, speech_intervals=prepared_track.speech_intervals
                 )
