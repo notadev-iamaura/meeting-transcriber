@@ -73,12 +73,70 @@ def test_weak_shared_component_without_clear_replay_windows_keeps_original() -> 
     np.testing.assert_array_equal(result, mic)
 
 
+def test_double_talk_does_not_invalidate_echo_only_turns_in_same_block(tmp_path: Path) -> None:
+    """강한 겹말이 중간에 있어도 앞뒤 상대 단독 발화를 내 마이크에 다시 남기지 않는다."""
+    far = _bandlimited(23, 9 * RATE)
+    far[8 * RATE :] = 0
+    delay = 1313
+    echo = 0.55 * np.pad(far, (delay, 0))[: len(far)]
+    reflection = delay + 199
+    echo -= 0.16 * np.pad(far, (reflection, 0))[: len(far)]
+    near = 1.4 * _bandlimited(901, len(far))
+    overlap = slice(5 * RATE // 2, 11 * RATE // 2)
+    reply = slice(8 * RATE + reflection, len(far))
+    near[: overlap.start] = 0
+    near[overlap.stop : reply.start] = 0
+    near[reply][::8] = 0
+    # 겹말 중 한 음절은 에코보다 조용해서 지연 상관이 높은 창으로도 관측된다.
+    near[7 * RATE // 2 : 4 * RATE] *= 0.16
+    microphone = echo + near
+    mute = slice(round(6.50 * RATE), round(6.74 * RATE))
+    microphone[mute] = 0
+    source = tmp_path / "overlap-and-reply.wav"
+    with sf.SoundFile(source, "w", RATE, 2, subtype="PCM_16") as recording:
+        recording.comment = RECORDING_TRACK_COMMENT
+        recording.write(np.column_stack((microphone, far)))
+    raw, _ = sf.read(source, dtype="int16")
+    with open_audio_path_no_symlinks(source) as (_, identity):
+        for name, channels in (("full", (MIC_CHANNEL, SYSTEM_CHANNEL)), ("retry", (MIC_CHANNEL,))):
+            dest = tmp_path / name
+            dest.mkdir()
+            tracks = extract_recording_tracks(
+                source, dest, channels, identity, echo_settings=SplitTrackProcessingConfig()
+            )
+            if SYSTEM_CHANNEL in channels:
+                remote, _ = sf.read(tracks[SYSTEM_CHANNEL], dtype="int16")
+                np.testing.assert_array_equal(remote, raw[:, SYSTEM_CHANNEL])
+            clean, _ = sf.read(tracks[MIC_CHANNEL])
+            for turn in (slice(0, overlap.start), slice(overlap.stop, 8 * RATE)):
+                assert np.linalg.norm(clean[turn]) < 0.01 * np.linalg.norm(echo[turn])
+            gain = np.dot(clean[overlap], near[overlap]) / np.dot(near[overlap], near[overlap])
+            assert gain == pytest.approx(1.0, abs=0.02)
+            assert np.linalg.norm(clean[overlap] - near[overlap]) < 0.16 * np.linalg.norm(
+                echo[overlap]
+            )
+            np.testing.assert_array_equal(clean[mute], 0)
+            np.testing.assert_array_equal(clean[reply], raw[reply, MIC_CHANNEL] / 32768)
+
+
 def test_ambiguous_periodic_reference_is_not_used_to_erase_the_microphone() -> None:
     """같은 패턴이 가능한 지연이 여럿이면 추정값을 적용하지 않는다."""
     signal = (0.12 * np.sin(np.arange(RATE * 5) * (2 * np.pi * 400 / RATE))).astype(np.float32)
     result, applied = suppress_recording_echo(signal, np.pad(signal, (HISTORY, 0)), RATE)
     assert not applied
     np.testing.assert_array_equal(result, signal)
+
+
+def test_high_correlation_alone_cannot_authorize_an_unverified_echo_path() -> None:
+    """강한 상관이 반복되어도 독립 검증 창에서 전달 함수를 재현하지 못하면 원음 보존."""
+    far = _bandlimited(333, 8 * RATE)
+    echo = 0.55 * np.pad(far, (1313, 0))[: len(far)]
+    alternating = np.arange(len(far)) // (RATE // 50) % 2
+    mic = (echo * np.where(alternating, 1.5, 0.2)).astype(np.float32)
+    mic[2 * RATE : 5 * RATE] += 1.25 * _bandlimited(102, 3 * RATE)
+    result, applied = suppress_recording_echo(mic, np.pad(far, (HISTORY, 0)), RATE)
+    assert not applied
+    np.testing.assert_array_equal(result, mic)
 
 
 @pytest.mark.parametrize("overlap_gain", [0.0, 0.09], ids=["echo-only", "quiet-double-talk"])
@@ -155,7 +213,11 @@ def test_muted_microphone_stays_at_pcm_floor_while_playback_continues(
     muted = np.zeros(size, dtype=bool)
     for index in mute_frames:
         muted[index * frame : (index + 1) * frame] = True
+    # 음소거 명령은 20ms 판정 프레임 중간에도 들어온다.
+    partial = slice(9 * rate + frame // 4, 9 * rate + 5 * frame + frame // 4)
+    muted[partial] = True
     mic[muted] = 0
+    mic[partial] = 1 / 32768
     mic[1261 * frame : 1262 * frame] = -1 / 32768
     source = tmp_path / "microphone-mute.wav"
     with sf.SoundFile(source, "w", rate, 2, subtype="PCM_16") as recording:

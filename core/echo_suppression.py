@@ -22,6 +22,7 @@ class _Window:
     start: int
     delay: int
     sign: float
+    correlation: float
 
 
 @dataclass(frozen=True)
@@ -69,7 +70,11 @@ def _match_windows(
             float(np.max(absolute[peak + exclusion + 1 :], initial=0.0)),
         )
         if absolute[peak] >= _MIN_CORRELATION and absolute[peak] - alternate >= 0.09:
-            windows.append(_Window(start, history - peak, float(np.sign(normalized[peak]))))
+            windows.append(
+                _Window(
+                    start, history - peak, float(np.sign(normalized[peak])), float(absolute[peak])
+                )
+            )
     return windows
 
 
@@ -258,6 +263,8 @@ def _validated_path(
     windows: list[_Window],
     previous: list[EchoPath],
     width: int,
+    *,
+    strict: bool = False,
 ) -> EchoPath | None:
     """같은 지연의 후보 중 일부에서 추정하고 나머지에서 전달 경로를 검증한다."""
     history = len(reference) - len(mic)
@@ -342,6 +349,7 @@ def _validated_path(
     best_path = None
     best_error = float("inf")
     short = width < rate // 2
+    strict = strict or short
     for taps, start_delay in candidates:
         estimate = _predict(reference, taps, start_delay, history, len(mic))
         # 짧은 후보는 고정 이득으로만 검증한다. 125ms 이득 추정 창은 100ms 훈련 창을 넘어간다.
@@ -356,8 +364,8 @@ def _validated_path(
         # 짧은 근거로 추정할 때는 모든 검증 창에서 재생이 마이크 에너지의 대부분을 설명해야 한다.
         if (
             error < best_error * 0.98
-            and np.mean(errors) < (0.06 if short else 0.52)
-            and max(errors) <= (0.12 if short else 0.80)
+            and np.mean(errors) < (0.06 if strict else 0.52)
+            and max(errors) <= (0.12 if strict else 0.80)
         ):
             best_path, best_error = EchoPath(taps, start_delay, delay), error
     return best_path
@@ -412,6 +420,18 @@ def suppress_recording_echo(
             if len(windows) < _MIN_WINDOWS:
                 continue
         path = _validated_path(mic, reference, rate, windows, paths + (previous or []), width)
+        if path is None and width == coarse_width:
+            # 강한 겹말이 전체 경로를 탈락시켰을 수 있다. 같은 지연에서 재생 차분이
+            # 마이크 차분 에너지의 절반 이상을 설명하는 상위 절반의 창을 쓴다.
+            # 새로 고른 창도 학습/검증에 나누며 모든 검증 창에 엄격한 잔차 한도를 적용한다.
+            rank = max(_MIN_WINDOWS, (len(windows) + 1) // 2)
+            scores = sorted((w.correlation for w in windows), reverse=True)
+            cutoff = max(0.5**0.5, scores[rank - 1])
+            clear = [window for window in windows if window.correlation >= cutoff]
+            if _MIN_WINDOWS <= len(clear) < len(windows):
+                path = _validated_path(
+                    mic, reference, rate, clear, paths + (previous or []), width, strict=True
+                )
         if path is not None:
             paths.append(path)
     if not paths:
@@ -449,6 +469,12 @@ def suppress_recording_echo(
         for stop in boundaries[1:][selected[:-1] & quiet[1:]]:
             weight[stop - frame // 2 : stop] = 1.0
         cleaned -= estimate * weight
-    # 재생음이 계속돼도 마이크가 PCM 바닥값인 프레임의 원 샘플을 보존한다.
-    np.copyto(cleaned, mic, where=np.repeat(quiet_mic, frame_lengths))
+    # 음소거 전환은 20ms 프레임 경계와 일치하지 않을 수 있다. 프레임 하나 이상
+    # PCM 바닥값이 이어지면 양쪽의 부분 프레임까지 정확히 원래 샘플을 보존한다.
+    protected = np.repeat(quiet_mic, frame_lengths)
+    at_floor = np.abs(mic) <= 1 / 32768
+    edges = np.flatnonzero(np.diff(at_floor, prepend=False, append=False)).reshape(-1, 2)
+    for start, stop in edges[edges[:, 1] - edges[:, 0] >= frame]:
+        protected[start:stop] = True
+    np.copyto(cleaned, mic, where=protected)
     return cleaned.astype(np.float32), True

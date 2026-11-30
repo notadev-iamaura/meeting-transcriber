@@ -107,6 +107,7 @@
             self._transcriptReadVersion = 0;
             self._allUtterances = [];
             self._micEchoCandidates = {};
+            self._micEchoNumberDisagreements = {};
             self._foldMicEchoes = false;
             self._vocabularyReviews = new Map();
             self._currentQuery = "";
@@ -397,7 +398,8 @@
 
             var onMicRetry = function () { self._retryMicTranscription(); };
             var onTrackChange = function () {
-                if (self._playingInterval) self._playInterval(self._playingInterval);
+                if (self._playingInterval && self._playingInterval.track) self._stopUtterancePlayback();
+                else if (self._playingInterval) self._playInterval(self._playingInterval);
             };
             els.playbackTrack.addEventListener("change", onTrackChange);
             self._listeners.push({ el: els.playbackTrack, type: "change", fn: onTrackChange });
@@ -675,7 +677,10 @@
             var data = this._micTranscription || {};
             var expired = Boolean(this._lastMeetingData && this._lastMeetingData.audio_expired_at);
             els.trackChoice.hidden = expired || !this._splitPlayback;
-            if (expired && this._playingInterval) this._stopUtterancePlayback();
+            els.timeline.classList.toggle("has-split-playback", !els.trackChoice.hidden);
+            if (this._playingInterval && (expired || (!this._splitPlayback && this._playingInterval.track))) {
+                this._stopUtterancePlayback();
+            }
             var status = data.status || "not_applicable";
             var pending = this._micRequestPending || status === "retry_queued" || status === "retrying";
             var failed = ["empty", "low_volume", "partial", "retry_failed"].indexOf(status) !== -1;
@@ -1054,15 +1059,34 @@
 
                 header.appendChild(timeEl);
                 if (!self._lastMeetingData || !self._lastMeetingData.audio_expired_at) header.appendChild(playBtn);
-                var remoteIndex = self._micEchoCandidates[utteranceIndex];
+                var numberMatch = self._micEchoNumberDisagreements[utteranceIndex];
+                var reviewNumbers = Number.isInteger(numberMatch);
+                var remoteIndex = reviewNumbers ? numberMatch : self._micEchoCandidates[utteranceIndex];
                 var remote = utterances[remoteIndex];
+                var comparison = null;
                 if (Number.isInteger(remoteIndex) && remote) {
-                    el.classList.add("mic-echo-candidate");
+                    if (!reviewNumbers) el.classList.add("mic-echo-candidate");
                     var label = document.createElement("span");
                     label.className = "mic-echo-label";
-                    label.textContent = "중복 후보 · " + (self._speakerLabels[remote.speaker] || remote.speaker)
+                    label.textContent = (reviewNumbers ? "숫자 표기 다름 · " : "중복 후보 · ")
+                        + (self._speakerLabels[remote.speaker] || remote.speaker)
                         + " " + App.formatTime(remote.start);
                     header.appendChild(label);
+                    if (reviewNumbers) {
+                        comparison = document.createElement("div");
+                        comparison.className = "mic-echo-comparison";
+                        ["mic", "system"].forEach(function (track) {
+                            var button = document.createElement("button");
+                            button.type = "button";
+                            button.className = "viewer-action-btn";
+                            button.textContent = track === "mic" ? "내 마이크 듣기" : "상대 음성 듣기";
+                            button.addEventListener("click", function () {
+                                self._toggleInterval(Math.min(u.start, remote.start),
+                                    Math.max(u.end, remote.end), el, button, track);
+                            });
+                            comparison.appendChild(button);
+                        });
+                    }
                 }
 
                 // 텍스트
@@ -1113,6 +1137,7 @@
 
                 content.appendChild(header);
                 content.appendChild(textEl);
+                if (comparison) content.appendChild(comparison);
                 var review = self._vocabularyReviews.get(utteranceIndex);
                 if (review) {
                     if (review.text === u.text && review.start === u.start && review.speaker === u.speaker) {
@@ -1160,26 +1185,27 @@
         };
 
         /** 같은 시각·같은 버튼을 다시 선택하면 정지한다. */
-        ViewerView.prototype._toggleInterval = function (start, end, el, btn) {
+        ViewerView.prototype._toggleInterval = function (start, end, el, btn, track) {
             if (this._playingInterval && this._playingInterval.btn === btn) {
                 this._stopUtterancePlayback();
                 return;
             }
             if (!Number.isFinite(start) || !Number.isFinite(end) || !(end > start)) return;
             this._playInterval({ start: Math.max(0, start), end: end, el: el, btn: btn,
-                label: btn.getAttribute("aria-label"), caption: btn.textContent });
+                track: track, label: btn.getAttribute("aria-label"), caption: btn.textContent });
         };
 
         /** 직접 녹음은 서버가 고른 구간 WAV, 일반 파일은 하나의 회의 음원에서 재생한다. */
         ViewerView.prototype._playInterval = function (interval) {
             var self = this;
             self._stopUtterancePlayback();
-            if (self._lastMeetingData && self._lastMeetingData.audio_expired_at) return;
+            if ((self._lastMeetingData && self._lastMeetingData.audio_expired_at) ||
+                (interval.track && !self._splitPlayback)) return;
             var audio = document.createElement("audio");
             var split = self._splitPlayback;
             var url = "/api/meetings/" + encodeURIComponent(self._meetingId) + "/audio";
             if (split) {
-                url += "/clip?" + new URLSearchParams({ track: self._els.playbackTrack.value,
+                url += "/clip?" + new URLSearchParams({ track: interval.track || self._els.playbackTrack.value,
                     start: String(interval.start), end: String(interval.end) }).toString();
             }
             self._audioElement = audio;
@@ -3586,7 +3612,9 @@
             }
 
             var candidates = data.mic_echo_candidates || {};
-            var signature = self._buildTranscriptSignature(stage, readonly, utterances) + JSON.stringify(candidates);
+            var numberDisagreements = data.mic_echo_number_disagreements || {};
+            var signature = self._buildTranscriptSignature(stage, readonly, utterances)
+                + JSON.stringify([candidates, numberDisagreements]);
             var speakerSignature = JSON.stringify([
                 data.self_speaker_revision, data.self_speaker_id, data.self_speaker_source, data.can_set_self_speaker
             ]);
@@ -3602,6 +3630,7 @@
 
             self._transcriptSourceStage = stage;
             self._micEchoCandidates = candidates;
+            self._micEchoNumberDisagreements = numberDisagreements;
             self._transcriptReadonly = readonly;
             self._transcriptSignature = signature;
             self._speakerSignature = speakerSignature;

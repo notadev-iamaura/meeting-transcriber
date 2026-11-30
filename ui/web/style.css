@@ -3669,6 +3669,17 @@ dialog.transcription-model-dialog::backdrop {
   color: var(--text-secondary);
 }
 
+.mic-echo-comparison {
+  display: none;
+}
+
+.has-split-playback .mic-echo-comparison {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
 .fold-mic-echoes .mic-echo-candidate:not(.playing):not(:has(.utterance-textarea, .vocabulary-review)) {
   display: none;
 }

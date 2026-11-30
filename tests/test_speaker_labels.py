@@ -337,10 +337,14 @@ def test_echo_review_uses_confirmed_mic_only(
     config: AppConfig, raw: str, split: bool, manual: bool, expected: dict[str, int]
 ) -> None:
     """수동 본인 지정과 가져온 이름은 마이크 출처와 구별하고 전사는 그대로 응답한다."""
-    path = _source(config, "sample", [raw, "SPEAKER_02"])
+    path = _source(config, "sample", [raw, "SPEAKER_02", raw, "SPEAKER_02"])
     data = json.loads(path.read_bytes())
     for row in data["utterances"]:
         row["text"] = "제품 출시 일정을 다음 주에 다시 확인하겠습니다."
+    for i, count in [(2, 2), (3, 3)]:
+        data["utterances"][i].update(
+            start=20 + i, end=25, text=f"자료 공유할 때 최소 {count}명은 추가하는 걸로 하겠습니다."
+        )
     path.write_text(json.dumps(data))
     path.with_name("transcribe.json").write_text(json.dumps({"separate_mic_track": split}))
     if manual:
@@ -353,6 +357,7 @@ def test_echo_review_uses_confirmed_mic_only(
         assert response.status_code == 200
         payload = response.json()
         assert payload["mic_echo_candidates"] == expected
-        assert [row["speaker"] for row in payload["utterances"]] == [raw, "SPEAKER_02"]
-        assert payload["total_utterances"] == 2
+        assert payload["mic_echo_number_disagreements"] == ({"2": 3} if split else {})
+        assert [row["speaker"] for row in payload["utterances"]] == [raw, "SPEAKER_02"] * 2
+        assert payload["total_utterances"] == 4
     assert path.read_bytes() == before

@@ -63,7 +63,7 @@ from core.job_queue import (
     rollback_retranscribe_staging,
 )
 from core.meeting_progress import recording_start
-from core.mic_echo_review import find_mic_echo_candidates
+from core.mic_echo_review import MicEchoReview, find_mic_echo_review
 from core.recording_channels import SELF_SPEAKER
 from core.user_settings import VocabularyCorrection
 from core.vocabulary_suggestions import suggest_vocabulary_edits
@@ -1395,6 +1395,7 @@ class TranscriptResponse(BaseModel):
     summary_needs_review: bool = False
     mic_transcription: dict[str, Any] | None = None
     mic_echo_candidates: dict[int, int] = Field(default_factory=dict)
+    mic_echo_number_disagreements: dict[int, int] = Field(default_factory=dict)
     vocabulary_suggestions: list[VocabularyCorrection] = Field(default_factory=list)
 
 
@@ -3276,6 +3277,11 @@ async def get_transcript(
             origin = "microphone"
         elif own is not None:
             origin = "label" if own == SELF_SPEAKER else "manual"
+        echo_review = (
+            await asyncio.to_thread(find_mic_echo_review, utterances)
+            if origin == "microphone" and own == SELF_SPEAKER
+            else MicEchoReview()
+        )
         return TranscriptResponse(
             utterances=utterances,
             meeting_id=meeting_id,
@@ -3288,11 +3294,8 @@ async def get_transcript(
             speaker_labels=labels,
             self_speaker_id=own,
             self_speaker_source=origin,
-            mic_echo_candidates=(
-                await asyncio.to_thread(find_mic_echo_candidates, utterances)
-                if origin == "microphone" and own == SELF_SPEAKER
-                else {}
-            ),
+            mic_echo_candidates=echo_review.candidates,
+            mic_echo_number_disagreements=echo_review.number_disagreements,
             self_speaker_revision=hashlib.sha256(raw_candidate.encode()).hexdigest(),
             can_set_self_speaker=(
                 completed
