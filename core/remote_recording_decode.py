@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-import subprocess
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -11,7 +10,8 @@ import numpy as np
 import soundfile as sf
 from numpy.typing import NDArray
 
-_WHISPER_RATE = 16000
+from core.whisper_backend import resample_pcm_16khz
+
 _WHISPER_WINDOW_SECONDS = 30
 
 
@@ -46,37 +46,6 @@ def _packets(
             data = data[: end - begin + margin]
         yield data, begin, cursor, end
         cursor = end
-
-
-def _whisper_samples(samples: NDArray[np.float32], rate: int) -> NDArray[np.float32]:
-    """파일 입력과 동일하게 FFmpeg로 16kHz를 맞춘다. 기본 16kHz 입력은 그대로 쓴다."""
-    if rate == _WHISPER_RATE:
-        return samples
-    result = subprocess.run(
-        [
-            "ffmpeg",
-            "-nostdin",
-            "-v",
-            "error",
-            "-f",
-            "f32le",
-            "-ar",
-            str(rate),
-            "-ac",
-            "1",
-            "-i",
-            "pipe:0",
-            "-f",
-            "f32le",
-            "-ar",
-            str(_WHISPER_RATE),
-            "pipe:1",
-        ],
-        input=samples.astype("<f4", copy=False).tobytes(),
-        capture_output=True,
-        check=True,
-    )
-    return np.frombuffer(result.stdout, dtype="<f4")
 
 
 def _aligned_segment(
@@ -138,7 +107,7 @@ def transcribe_remote_recording(
             for samples, begin, owned_start, owned_end in _packets(source, first, last):
                 if not np.any(samples[owned_start - begin : owned_end - begin]):
                     continue
-                result = transcribe(_whisper_samples(samples, rate), temperature=0.0, **kwargs)
+                result = transcribe(resample_pcm_16khz(samples, rate), temperature=0.0, **kwargs)
                 language = result.get("language", language)
                 for segment in result.get("segments", []):
                     aligned = _aligned_segment(

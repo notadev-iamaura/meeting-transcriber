@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -65,9 +66,12 @@ def _read_json(path: Path) -> dict[str, Any]:
     return value
 
 
-def uncovered_mic_speech(speech: Any, rows: Any, settings: Any) -> list[list[float]]:
-    """검증된 실제 음성에서 전사 시각을 제외한 연속 누락 후보만 반환한다."""
+def uncovered_mic_speech(
+    speech: Any, rows: Any, settings: Any, *, include_boundary_audio: bool = False
+) -> list[list[float]]:
+    """음성의 전사 공백을 찾고, 재인식에는 기존 발화와 닿는 경계의 소리도 포함한다."""
     tolerance = settings.transcript_time_tolerance_seconds
+    context = tolerance if include_boundary_audio else 0.0
     coverage = sorted(
         (float(row["start"]) - tolerance, float(row["end"]) + tolerance) for row in rows
     )
@@ -80,20 +84,27 @@ def uncovered_mic_speech(speech: Any, rows: Any, settings: Any) -> list[list[flo
             if start >= right:
                 break
             if start - cursor >= settings.missing_speech_min_seconds:
-                missing.append([cursor, min(float(right), start)])
+                missing.append(
+                    [max(float(left), cursor - context), min(float(right), start + context)]
+                )
             cursor = max(cursor, end)
             if cursor >= right:
                 break
         if right - cursor >= settings.missing_speech_min_seconds:
-            missing.append([cursor, float(right)])
+            missing.append([max(float(left), cursor - context), float(right)])
     return missing
+
+
+def _mic_rows(source: dict[str, Any]) -> list[dict[str, Any]]:
+    """마이크로 인식된 기존 발화만 골라낸다."""
+    return [row for row in source.get("utterances", []) if row.get("speaker") == SELF_SPEAKER]
 
 
 def _new_mic_rows(
     source: dict[str, Any], candidates: list[dict[str, Any]], tolerance: float
 ) -> list[dict[str, Any]]:
     """기존 내 발화와 시간이 겹치는 결과는 바꾸지 않고 새 시간대만 더한다."""
-    own = [row for row in source.get("utterances", []) if row.get("speaker") == SELF_SPEAKER]
+    own = _mic_rows(source)
     added: list[dict[str, Any]] = []
     for row in sorted(candidates, key=lambda item: (item["start"], item["end"])):
         if not str(row.get("text", "")).strip() or row["end"] <= row["start"]:
@@ -271,16 +282,14 @@ async def retry_mic_track(
     def finish(journal: dict[str, Any], source: dict[str, Any]) -> None:
         """추가 수와 남아 있는 음성 공백을 저장해 성공과 누락을 별도로 알린다."""
         missing = uncovered_mic_speech(
-            journal.get("speech_intervals", []),
-            [row for row in source["utterances"] if row.get("speaker") == SELF_SPEAKER],
-            settings,
+            journal.get("speech_intervals", []), _mic_rows(source), settings
         )
         count = len(journal.get("mic_rows", []))
         message = PARTIAL_MESSAGE if missing else "마이크 트랙 전사를 완료했습니다."
         if not count:
             message = "새로 추가할 마이크 발화가 없습니다. 기존 발화와 편집을 그대로 보존했습니다."
             if missing:
-                message += f" {PARTIAL_MESSAGE}"
+                message = "이번 재전사에서 추가할 문장을 인식하지 못했습니다. 확인할 마이크 구간이 남아 있습니다."
         write_mic_status(
             status_path,
             "partial" if missing else "complete",
@@ -383,13 +392,38 @@ async def retry_mic_track(
                     raise EmptyTranscriptError(
                         "마이크 트랙에서 전사할 음성 구간을 찾지 못했습니다."
                     )
-                result = await pipeline._transcribe_wav(
-                    track.path,
-                    selected_provider="local",
-                    selected_model=model,
-                    prepared_track=track,
+                own = _mic_rows(source)
+                missing = (
+                    uncovered_mic_speech(
+                        track.speech_intervals, own, settings, include_boundary_audio=True
+                    )
+                    if own
+                    else []
                 )
-                if not result.segments:
+                # 기존 발화와 다시 한 문장으로 합쳐지면 새 부분까지 저장할 수 없다.
+                # 현재 원음·원문에서 다시 확인한 공백을 독립 구간으로 전사한다.
+                decode_track = (
+                    replace(
+                        track,
+                        clip_timestamps=tuple(time for span in missing for time in span),
+                        speech_intervals=tuple((left, right) for left, right in missing),
+                    )
+                    if missing
+                    else track
+                )
+                try:
+                    result = await pipeline._transcribe_wav(
+                        decode_track.path,
+                        selected_provider="local",
+                        selected_model=model,
+                        prepared_track=decode_track,
+                    )
+                    segments = result.segments
+                except EmptyTranscriptError:
+                    if not missing:
+                        raise
+                    segments = []
+                if not segments and not missing:
                     raise EmptyTranscriptError("마이크 재전사 결과가 비어 있습니다.")
             check_cancel()
             pipeline._assert_input_identity(audio_path, identity)
@@ -402,9 +436,15 @@ async def retry_mic_track(
                     "end": segment.end,
                     "was_corrected": False,
                 }
-                for segment in result.segments
+                for segment in segments
+                if not missing
+                or any(
+                    round(left, 4) <= segment.start < segment.end <= round(right, 4)
+                    for left, right in missing
+                )
             ]
-            mic_rows = _new_mic_rows(source, mic_rows, settings.transcript_time_tolerance_seconds)
+            tolerance = 0.0 if missing else settings.transcript_time_tolerance_seconds
+            mic_rows = _new_mic_rows(source, mic_rows, tolerance)
             attempt = uuid.uuid4().hex
             replacement = _with_mic_rows(config, meeting_id, source, mic_rows, attempt)
             journal = {

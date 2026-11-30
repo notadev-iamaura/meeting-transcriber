@@ -78,14 +78,15 @@ async def test_native_recording_failure_does_not_announce_recording(
     assert recorder._process is None
 
 
-def test_disjoint_recording_clips_decode_only_requested_samples(tmp_path: Path) -> None:
+@pytest.mark.parametrize("rate", [8000, 16000, 48000], ids=["8kHz", "16kHz", "48kHz"])
+def test_disjoint_recording_clips_decode_only_requested_samples(tmp_path: Path, rate: int) -> None:
     """긴 무음을 모델에 넘기지 않고 두 번째 발화도 원래 시각에 놓는다."""
     path = tmp_path / "two-utterances.wav"
-    audio = np.zeros(16000 * 95, dtype="<i2")
-    audio[16000 : 2 * 16000] = 6000
-    audio[92 * 16000 : 93 * 16000] = -9000
+    audio = np.zeros(rate * 95, dtype="<i2")
+    audio[rate : 2 * rate] = 6000
+    audio[92 * rate : 93 * rate] = -9000
     with wave.open(str(path), "wb") as wav:
-        wav.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        wav.setparams((1, 2, rate, 0, "NONE", "not compressed"))
         wav.writeframes(audio.tobytes())
 
     spans = []
@@ -98,7 +99,8 @@ def test_disjoint_recording_clips_decode_only_requested_samples(tmp_path: Path) 
         }
 
     result = _transcribe_recording_clips(fake_whisper, str(path), [1, 2, 92, 93])
-    assert spans == [(16000, 6000 / 32768), (16000, -9000 / 32768)]
+    assert [span[0] for span in spans] == [16000, 16000]
+    assert [span[1] for span in spans] == pytest.approx([6000 / 32768, -9000 / 32768])
     assert result["text"] == "한마디 한마디"
     assert [segment["start"] for segment in result["segments"]] == [1.0, 92.0]
     assert result["segments"][1]["words"] == [{"start": 92.1, "end": 92.8}]
@@ -430,8 +432,9 @@ def test_speech_detector_failure_is_not_silently_treated_as_empty_channel(
         prepare_recording_track(path, SplitTrackProcessingConfig(), -40)
 
 
+@pytest.mark.parametrize("rate", [16000, 48000], ids=["16kHz", "48kHz"])
 def test_speech_detection_unions_overlapping_blocks_without_reordering_or_duplicates(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rate: int
 ) -> None:
     """중첩 블록이 앞선 발화를 다시 찾더라도 전사 범위를 역전·중복하지 않는다."""
     from types import SimpleNamespace
@@ -440,7 +443,7 @@ def test_speech_detection_unions_overlapping_blocks_without_reordering_or_duplic
 
     from core.recording_channels import _detect_recording_speech
 
-    rate = 16000
+    detector_rate = 16000
     path = tmp_path / "block-boundaries.wav"
     samples = np.arange(rate * 50, dtype=np.float32) / (rate * 50) * 0.5
     sf.write(path, samples, rate, subtype="PCM_16")
@@ -454,13 +457,14 @@ def test_speech_detection_unions_overlapping_blocks_without_reordering_or_duplic
 
     def timestamps(audio: Any, selected_model: object, **kwargs: Any) -> list[dict[str, int]]:
         assert selected_model is model
-        assert kwargs["sampling_rate"] == rate
+        assert kwargs["sampling_rate"] == detector_rate
         assert kwargs["min_speech_duration_ms"] == 64
         assert kwargs["speech_pad_ms"] == 450
         ranges = local_regions[len(observed)]
         observed.append((len(audio), float(audio[0])))
         return [
-            {"start": round(left * rate), "end": round(right * rate)} for left, right in ranges
+            {"start": round(left * detector_rate), "end": round(right * detector_rate)}
+            for left, right in ranges
         ]
 
     monkeypatch.setitem(
@@ -470,7 +474,7 @@ def test_speech_detection_unions_overlapping_blocks_without_reordering_or_duplic
     )
     regions = _detect_recording_speech(path, 0.2)
 
-    assert [length for length, _ in observed] == [rate * 24, rate * 24, rate * 6]
+    assert [length for length, _ in observed] == [detector_rate * t for t in (24, 24, 6)]
     assert [first for _, first in observed] == pytest.approx([0.0, 0.22, 0.44], abs=1 / 32768)
     assert regions == [(21.5, 22.8), (23.3, 24.5), (43.5, 46.0), (48.0, 49.0)]
     assert all(

@@ -743,12 +743,13 @@ class Transcriber:
                 # 전사를 별도 스레드에서 실행 (CPU/GPU 집약 작업)
                 if prepared_recording_track:
                     # 앱의 분리 녹음은 Whisper가 지원하는 greedy로 바로 실행한다.
+                    # 재전사에서 한 구간만 지정해도 해당 PCM만 읽는다.
                     kwargs = self._build_transcribe_kwargs(whisper_module, vad_clip_timestamps)
                     raw_result = await asyncio.wait_for(
                         await_native_inference(
                             whisper_module.transcribe,
                             str(audio_path),
-                            disjoint_recording_clips=len(vad_clip_timestamps or []) > 2,
+                            disjoint_recording_clips=bool(vad_clip_timestamps),
                             remote_recording_track=remote_recording_track,
                             **kwargs,
                         ),
