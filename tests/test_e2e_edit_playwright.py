@@ -497,7 +497,7 @@ def test_mic_echo_review_fold_search_and_original(page: Page, test_base_dir: Pat
     rows = page.locator("#viewerTimeline .utterance")
     expect(rows).to_have_count(6)
     expect(rows.nth(0).locator(".mic-echo-label")).to_contain_text("00:18")
-    expect(rows.nth(5).locator(".mic-echo-label")).to_have_text("숫자 표기 다름 · 참석자 1 03:58")
+    expect(rows.nth(5).locator(".mic-echo-label")).to_have_text("숫자 표기 다름 · 참석자 2 03:58")
     toggle = page.locator("#viewerMicEchoToggle")
     expect(toggle).to_have_text("중복 후보 1개 접기")
     toggle.click()
