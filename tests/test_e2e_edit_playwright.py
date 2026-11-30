@@ -459,6 +459,12 @@ def _seed_mic_echo_meeting(base_dir: Path, meeting_id: str) -> Path:
             (18.0, "SPEAKER_01", phrase),
             (25.0, "나", "저는 마이크 설정을 직접 확인해 보겠습니다."),
             (25.0, "SPEAKER_01", "그동안 제가 자료를 정리하겠습니다."),
+            (
+                238.0,
+                "SPEAKER_01",
+                "서가에 벌써 한 권인데 적어도 1권 정도는 그 옆에 넉넉하게 더 채우는 것이 좋을 것 같아요.",
+            ),
+            (239.0, "나", "서가에 1권이 적어도 3권 정도면 채우는 것이 좋을 것 같아요."),
         )
     ]
     transcript["separate_mic_track"] = True
@@ -468,19 +474,52 @@ def _seed_mic_echo_meeting(base_dir: Path, meeting_id: str) -> Path:
 
 def test_mic_echo_review_fold_search_and_original(page: Page, test_base_dir: Path) -> None:
     """중복 후보만 접고, 검색 시 원문 양쪽과 내용이 다른 동시 발화를 보존한다."""
+    import io
+    import wave
+    from urllib.parse import parse_qs, urlsplit
+
+    import numpy as np
+    import soundfile as sf
+
+    from core.recording_channels import RECORDING_TRACK_COMMENT
+
     meeting_id = "meeting_20260407_143051"
     path = _seed_mic_echo_meeting(test_base_dir, meeting_id)
     original = path.read_bytes()
+    audio = test_base_dir / "audio_input" / f"{meeting_id}.wav"
+    rate = 8000
+    samples = np.zeros((243 * rate, 2), dtype=np.int16)
+    samples[238 * rate :] = (100, 300)
+    with sf.SoundFile(audio, "w", samplerate=rate, channels=2, subtype="PCM_16") as recording:
+        recording.comment = RECORDING_TRACK_COMMENT
+        recording.write(samples)
     page.goto(f"{BASE_URL}/app/viewer/{meeting_id}")
     rows = page.locator("#viewerTimeline .utterance")
-    expect(rows).to_have_count(4)
+    expect(rows).to_have_count(6)
     expect(rows.nth(0).locator(".mic-echo-label")).to_contain_text("00:18")
+    expect(rows.nth(5).locator(".mic-echo-label")).to_have_text("숫자 표기 다름 · 참석자 1 03:58")
     toggle = page.locator("#viewerMicEchoToggle")
     expect(toggle).to_have_text("중복 후보 1개 접기")
     toggle.click()
     expect(rows.nth(0)).to_be_hidden()
-    for i in (1, 2, 3):
+    for i in (1, 2, 3, 4, 5):
         expect(rows.nth(i)).to_be_visible()
+    for caption, track, expected_sample in [
+        ("내 마이크 듣기", "mic", 100),
+        ("상대 음성 듣기", "system", 300),
+    ]:
+        with page.expect_response(lambda response: "/audio/clip?" in response.url) as clip:
+            rows.nth(5).get_by_role("button", name=caption).click()
+        assert clip.value.ok
+        assert parse_qs(urlsplit(clip.value.url).query) == {
+            "track": [track],
+            "start": ["238"],
+            "end": ["242"],
+        }
+        with wave.open(io.BytesIO(page.request.get(clip.value.url).body())) as played:
+            assert played.getnframes() == 4 * rate
+            assert int.from_bytes(played.readframes(1), "little", signed=True) == expected_sample
+    expect(page.locator("#viewerPlaybackTrack")).to_have_value("mix")
     page.locator("#viewerSearchInput").fill("검색 화면")
     expect(toggle).to_be_disabled()
     expect(rows.nth(0)).to_be_visible()
@@ -489,6 +528,11 @@ def test_mic_echo_review_fold_search_and_original(page: Page, test_base_dir: Pat
     expect(rows.nth(0)).to_be_hidden()
     toggle.click()
     expect(rows.nth(0)).to_be_visible()
+    audio.unlink()
+    page.reload()
+    expect(rows.nth(5).locator(".mic-echo-label")).to_be_visible()
+    expect(rows.nth(5).get_by_role("button", name="내 마이크 듣기")).to_be_hidden()
+    expect(rows.nth(5).get_by_role("button", name="상대 음성 듣기")).to_be_hidden()
     assert path.read_bytes() == original
 
 

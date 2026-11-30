@@ -180,7 +180,10 @@ def extract_recording_tracks(
                     previous_paths,
                 )
                 block = audio[start - ref_start : stop - ref_start]
-                block[:, MIC_CHANNEL] = cleaned[start - left : stop - left]
+                # PCM16으로 내림 저장할 때 FFT 수치 오차가 1 LSB의 잡음이 되지 않게 한다.
+                block[:, MIC_CHANNEL] = (
+                    np.rint(cleaned[start - left : stop - left] * 32768) / 32768
+                )
                 echo_blocks += int(applied)
             else:
                 block = source.read(stop - start, dtype="int16", always_2d=True)
