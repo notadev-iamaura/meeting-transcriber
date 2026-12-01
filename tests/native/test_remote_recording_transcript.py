@@ -14,7 +14,8 @@ import soundfile as sf
 from config import AppConfig, PathsConfig
 from core.model_manager import ModelLoadManager
 from core.pipeline import PipelineManager
-from core.recording_channels import RECORDING_TRACK_COMMENT
+from core.recording_channels import RECORDING_TRACK_COMMENT, SELF_SPEAKER
+from steps.transcriber import TranscriptResult
 
 pytestmark = pytest.mark.native
 
@@ -25,16 +26,9 @@ _SCRIPT = (
 )
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("script", "playback_times"),
-    [(_SCRIPT, (1.0, 17.0)), ("맞아요.", (10.05,))],
-    ids=["repeated-across-whisper-window", "isolated-short-room-echo"],
-)
-async def test_only_the_remote_track_transcribes_loudspeaker_speech(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str, playback_times: tuple[float, ...]
-) -> None:
-    """반복 재생과 고립된 한마디의 반사음이 마이크로 들어와도 상대 트랙에만 전사한다."""
+@pytest.fixture
+def local_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[AppConfig, Path]:
+    """이미 설치한 한국어 음성과 모델만 사용한다."""
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         pytest.skip("Apple Silicon Mac용 로컬 음성 검증")
     from huggingface_hub import try_to_load_from_cache
@@ -52,7 +46,11 @@ async def test_only_the_remote_track_transcribes_loudspeaker_speech(
     if not run_preflight().can_use_mlx:
         pytest.skip("로컬 MLX 추론을 실행할 수 없습니다.")
 
-    spoken = tmp_path / "remote.aiff"
+    config.paths.resolved_audio_input_dir.mkdir()
+    return config, Path(weights).parent
+
+
+def _synthesize(spoken: Path, script: str) -> np.ndarray:
     subprocess.run(["say", "-v", "Yuna", "-r", "175", "-o", str(spoken), script], check=True)
     pcm = subprocess.check_output(
         [
@@ -71,6 +69,31 @@ async def test_only_the_remote_track_transcribes_loudspeaker_speech(
         ]
     )
     samples = np.frombuffer(pcm, dtype="<i2")
+    assert len(samples), "한국어 음성 합성 결과가 비어 있습니다."
+    return samples
+
+
+def _write_tracks(path: Path, microphone: np.ndarray, remote: np.ndarray) -> None:
+    with sf.SoundFile(path, "w", 16000, 2, subtype="PCM_16") as recording:
+        recording.comment = RECORDING_TRACK_COMMENT
+        recording.write(np.column_stack((microphone, remote)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("script", "playback_times"),
+    [(_SCRIPT, (1.0, 17.0)), ("맞아요.", (10.05,))],
+    ids=["repeated-across-whisper-window", "isolated-short-room-echo"],
+)
+async def test_only_the_remote_track_transcribes_loudspeaker_speech(
+    tmp_path: Path,
+    local_model: tuple[AppConfig, Path],
+    script: str,
+    playback_times: tuple[float, ...],
+) -> None:
+    """반복 재생과 고립된 한마디의 반사음이 마이크로 들어와도 상대 트랙에만 전사한다."""
+    config, model = local_model
+    samples = _synthesize(tmp_path / "remote.aiff", script)
     rate = 16000
     remote = np.zeros(34 * rate, dtype=np.int16)
     for second in playback_times:
@@ -87,22 +110,69 @@ async def test_only_the_remote_track_transcribes_loudspeaker_speech(
     else:
         microphone = np.zeros_like(remote)
         microphone[640:] = remote[:-640] // 2  # 상대 소리만 40ms 늦게 마이크로 돌아온다.
-    config.paths.resolved_audio_input_dir.mkdir()
     source = config.paths.resolved_audio_input_dir / "synthetic.wav"
-    with sf.SoundFile(source, "w", rate, 2, subtype="PCM_16") as recording:
-        recording.comment = RECORDING_TRACK_COMMENT
-        recording.write(np.column_stack((microphone, remote)))
-
+    _write_tracks(source, microphone, remote)
     expected = re.sub(r"[\s.]", "", script)
     pipeline = PipelineManager(config, ModelLoadManager())
     for attempt in range(2):
         checkpoint = config.paths.resolved_checkpoints_dir / f"run-{attempt}" / "transcribe.json"
         checkpoint.parent.mkdir(parents=True)
         result = await pipeline._run_step_transcribe(
-            source, checkpoint, stt_provider="local", stt_model=str(Path(weights).parent)
+            source, checkpoint, stt_provider="local", stt_model=str(model)
         )
         assert result.separate_mic_track and all(s.speaker is None for s in result.segments)
         intervals = ((0, 34),) if len(playback_times) == 1 else ((0, 16), (16, 34))
         for left, right in intervals:
             actual = "".join(s.text for s in result.segments if left <= s.start < right)
             assert re.sub(r"[\s.,!?]", "", actual) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ppm", [150, -150])
+async def test_clock_drift_keeps_only_local_words_on_the_mic(
+    tmp_path: Path, local_model: tuple[AppConfig, Path], ppm: int
+) -> None:
+    """양쪽 트랙의 클록 속도가 달라도 동시 발화와 마이크 단독 발화가 대조군과 일치한다."""
+    config, model = local_model
+    rate = 16000
+    remote = np.zeros(36 * rate, dtype=np.int16)
+    near = np.zeros_like(remote)
+    remote_phrase = _synthesize(tmp_path / "far.aiff", _SCRIPT)
+    near_phrase = _synthesize(tmp_path / "near.aiff", "도시락은 제가 준비하겠습니다.")
+    remote[rate : rate + len(remote_phrase)] = remote_phrase
+    # 같은 내 문장을 상대가 말하는 도중과 상대가 잠잠해진 뒤에 한 번씩 말한다.
+    for second in (5, 23):
+        near[second * rate : second * rate + len(near_phrase)] = near_phrase
+    index = np.arange(len(remote))
+    playback = np.interp(index * (1 + ppm * 1e-6) - 0.082 * rate, index, remote)
+    mixed = np.clip(np.rint(near + playback * 0.55), -32768, 32767).astype(np.int16)
+
+    pipeline = PipelineManager(config, ModelLoadManager())
+
+    async def transcribe(name: str, mic: np.ndarray) -> TranscriptResult:
+        source = config.paths.resolved_audio_input_dir / f"{name}.wav"
+        _write_tracks(source, mic, remote)
+        checkpoint = config.paths.resolved_checkpoints_dir / name / "transcribe.json"
+        checkpoint.parent.mkdir(parents=True)
+        return await pipeline._run_step_transcribe(
+            source, checkpoint, stt_provider="local", stt_model=str(model)
+        )
+
+    control = await transcribe("clean", near)
+    actual = await transcribe("leaked", mixed)
+
+    def words(result: TranscriptResult, speaker: str | None, start: float, end: float) -> str:
+        text = "".join(
+            s.text for s in result.segments if s.speaker == speaker and start <= s.start < end
+        )
+        return re.sub(r"[\s.,!?]", "", text)
+
+    assert actual.separate_mic_track and control.separate_mic_track
+    assert {s.speaker for s in actual.segments} == {None, SELF_SPEAKER}
+    assert (
+        words(actual, None, 0, 36) == words(control, None, 0, 36) == re.sub(r"[\s.]", "", _SCRIPT)
+    )
+    for start, end in ((0, 18), (18, 36)):
+        expected = words(control, SELF_SPEAKER, start, end)
+        assert expected == "도시락은제가준비하겠습니다"
+        assert words(actual, SELF_SPEAKER, start, end) == expected

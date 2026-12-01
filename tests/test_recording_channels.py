@@ -27,7 +27,10 @@ from core.job_queue import AsyncJobQueue, JobQueue, JobStatus
 from core.model_manager import ModelLoadManager
 from core.pipeline import PipelineManager, PipelineStep, ResourceStatus
 from core.recording_channels import (
+    MIC_CHANNEL,
     RECORDING_TRACK_COMMENT,
+    SYSTEM_CHANNEL,
+    extract_recording_tracks,
     has_separate_mic_track,
     prepare_recording_track,
 )
@@ -121,6 +124,82 @@ def _read_pcm_sample(wav_path: Path, *, channels: int, seconds: int) -> tuple[in
         assert wav.getnchannels() == channels
         assert wav.getnframes() == 16000 * seconds
         return struct.unpack(f"<{channels}h", wav.readframes(1))
+
+
+def test_clock_drift_across_extraction_blocks_preserves_both_timelines(tmp_path: Path) -> None:
+    """24초 처리 경계 양쪽에서 지연이 계속 변해도 몰려 있던 겹말과 원 시각을 보존한다."""
+    import soundfile as sf
+
+    rate = 16000
+    size = 53 * rate
+    samples = np.arange(size)
+    rng = np.random.default_rng(721)
+    remote = np.convolve(rng.normal(0, 0.06, size), [0.25, 0.5, 0.25], mode="same")
+    remote[50 * rate :] = 0
+    echo = 0.45 * np.interp(samples * (1 - 150e-6) - 0.082 * rate, samples, remote, left=0)
+    near = np.zeros(size)
+    overlap = slice(47 * rate, 49 * rate)
+    reply = slice(51 * rate, size)
+    for turn in (overlap, reply):
+        near[turn] = rng.normal(0, 0.055, turn.stop - turn.start)
+    source = tmp_path / "two-clocks.wav"
+    pcm = np.rint(np.column_stack((near + echo, remote)) * 32768).astype(np.int16)
+    with sf.SoundFile(source, "w", rate, 2, subtype="PCM_16") as wav:
+        wav.comment = RECORDING_TRACK_COMMENT
+        wav.write(pcm)
+    tracks = extract_recording_tracks(
+        source,
+        tmp_path,
+        (MIC_CHANNEL, SYSTEM_CHANNEL),
+        inspect_audio_path_no_symlinks(source),
+        echo_settings=SplitTrackProcessingConfig(),
+    )
+    clean, _ = sf.read(tracks[MIC_CHANNEL])
+    far, _ = sf.read(tracks[SYSTEM_CHANNEL], dtype="int16")
+    np.testing.assert_array_equal(far, pcm[:, SYSTEM_CHANNEL])
+    assert len(clean) == size
+    np.testing.assert_array_equal(clean[reply], pcm[reply, MIC_CHANNEL] / 32768)
+    for boundary in (24, 48):
+        for side in (-1, 0):
+            start = boundary * rate + side * rate // 2
+            window = slice(start, start + rate // 2)
+            assert np.linalg.norm(clean[window] - near[window]) < 0.25 * np.linalg.norm(
+                echo[window]
+            )
+
+
+@pytest.mark.parametrize("headphones", [False, True], ids=["same-speakers", "headphones"])
+def test_short_final_block_confirms_replay_after_a_pause(tmp_path: Path, headphones: bool) -> None:
+    """마지막 2초에서 재생이 계속될 때만 앞선 구간의 시계 보정을 사용한다."""
+    import soundfile as sf
+
+    rate = 8000
+    index = np.arange(26 * rate)
+    rng = np.random.default_rng(471)
+    far = np.convolve(rng.normal(0, 0.06, len(index)), [0.25, 0.5, 0.25], mode="same")
+    far[20 * rate : 24 * rate] = 0
+    mic = 0.47 * np.interp(index * (1 - 150e-6) - 0.382 * rate, index, far, left=0)
+    if headphones:
+        # 이어폰으로 바뀐 이후에는 상대가 계속 말해도 마이크에는 내 음성만 들어온다.
+        mic[24 * rate :] = rng.normal(0, 0.08, 2 * rate)
+    path = tmp_path / "final-utterance.wav"
+    with sf.SoundFile(path, "w", rate, 2, subtype="PCM_16") as wav:
+        wav.comment = RECORDING_TRACK_COMMENT
+        wav.write(np.column_stack((mic, far)))
+    tracks = extract_recording_tracks(
+        path,
+        tmp_path,
+        (MIC_CHANNEL,),
+        inspect_audio_path_no_symlinks(path),
+        echo_settings=SplitTrackProcessingConfig(),
+    )
+    clean, _ = sf.read(tracks[MIC_CHANNEL])
+    assert len(clean) == len(far)
+    if headphones:
+        raw, _ = sf.read(path)
+        np.testing.assert_array_equal(clean[24 * rate :], raw[24 * rate :, MIC_CHANNEL])
+    else:
+        assert np.linalg.norm(clean[-rate:]) < 0.25 * np.linalg.norm(mic[-rate:])
 
 
 @pytest.mark.asyncio

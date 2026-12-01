@@ -64,6 +64,47 @@ def test_no_echo_path_keeps_simultaneous_independent_inputs_bitwise_unchanged() 
     np.testing.assert_array_equal(result, mic)
 
 
+@pytest.mark.parametrize(("rate", "ppm"), [(8000, -150), (16000, 150), (48000, 150)])
+def test_fractional_clock_drift_removes_replay_and_preserves_double_talk(
+    rate: int, ppm: int
+) -> None:
+    far = _bandlimited(1234, 12 * rate)
+    far[9 * rate :] = 0
+    samples = np.arange(len(far))
+    delay = 0.082 * rate + ppm * 1e-6 * samples
+    replay = np.interp(samples - delay, samples, far, left=0, right=0)
+    echo = 0.55 * replay - 0.15 * np.pad(replay, (rate // 40, 0))[: len(far)]
+    overlap = slice(3 * rate, 6 * rate)
+    reply = slice(10 * rate, len(far))
+    near = 0.8 * _bandlimited(734, len(far))
+    near[: overlap.start] = 0
+    near[overlap.stop : reply.start] = 0
+    mic = (near + echo).astype(np.float32)
+    cleaned, applied = suppress_recording_echo(mic, np.pad(far, (rate // 2, 0)), rate)
+    assert applied
+    # 정수 지연만 맞추면 작은 잔향도 증폭된 마이크 사본에서 음성으로 검출된다.
+    solo = slice(rate // 2, overlap.start)
+    assert np.linalg.norm(cleaned[solo]) < 0.01 * np.linalg.norm(echo[solo])
+    assert np.linalg.norm(cleaned[overlap] - near[overlap]) < 0.07 * np.linalg.norm(near[overlap])
+    np.testing.assert_array_equal(np.rint(cleaned[reply] * 32768), np.rint(mic[reply] * 32768))
+
+
+@pytest.mark.parametrize(("initial_delay", "ppm"), [(0.497, 200), (0.003, -200)])
+def test_clock_extrapolation_cannot_remove_sound_outside_the_delay_range(
+    initial_delay: float, ppm: int
+) -> None:
+    rate = 8000
+    far = _bandlimited(39, 24 * rate)
+    samples = np.arange(len(far))
+    delay = initial_delay * rate + ppm * 1e-6 * samples
+    mic = (0.45 * np.interp(samples - delay, samples, far, left=0, right=0)).astype(np.float32)
+    reference = np.pad(far, (rate // 2, 0))
+    cleaned, _ = suppress_recording_echo(mic, reference, rate)
+    outside = (delay < -1) | (delay > rate // 2 + 1)
+    assert np.count_nonzero(outside) >= rate
+    np.testing.assert_array_equal(cleaned[outside], mic[outside])
+
+
 def test_weak_shared_component_without_clear_replay_windows_keeps_original() -> None:
     """일부 상관이 있어도 독립 검증에서 재생 파형이 주성분으로 확인되어야 한다."""
     far = _bandlimited(73, RATE * 6)
