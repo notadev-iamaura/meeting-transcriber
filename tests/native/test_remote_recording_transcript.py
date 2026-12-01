@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import platform
 import re
 import subprocess
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -130,7 +133,7 @@ async def test_only_the_remote_track_transcribes_loudspeaker_speech(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("ppm", [150, -150])
 async def test_clock_drift_keeps_only_local_words_on_the_mic(
-    tmp_path: Path, local_model: tuple[AppConfig, Path], ppm: int
+    tmp_path: Path, local_model: tuple[AppConfig, Path], ppm: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """양쪽 트랙의 클록 속도가 달라도 동시 발화와 마이크 단독 발화가 대조군과 일치한다."""
     config, model = local_model
@@ -148,6 +151,10 @@ async def test_clock_drift_keeps_only_local_words_on_the_mic(
     mixed = np.clip(np.rint(near + playback * 0.55), -32768, 32767).astype(np.int16)
 
     pipeline = PipelineManager(config, ModelLoadManager())
+    events: list[dict[str, Any]] = []
+
+    async def on_mic_status(event: dict[str, Any]) -> None:
+        events.append(event)
 
     async def transcribe(name: str, mic: np.ndarray) -> TranscriptResult:
         source = config.paths.resolved_audio_input_dir / f"{name}.wav"
@@ -155,7 +162,11 @@ async def test_clock_drift_keeps_only_local_words_on_the_mic(
         checkpoint = config.paths.resolved_checkpoints_dir / name / "transcribe.json"
         checkpoint.parent.mkdir(parents=True)
         return await pipeline._run_step_transcribe(
-            source, checkpoint, stt_provider="local", stt_model=str(model)
+            source,
+            checkpoint,
+            stt_provider="local",
+            stt_model=str(model),
+            on_mic_status=on_mic_status,
         )
 
     control = await transcribe("clean", near)
@@ -176,3 +187,36 @@ async def test_clock_drift_keeps_only_local_words_on_the_mic(
         expected = words(control, SELF_SPEAKER, start, end)
         assert expected == "도시락은제가준비하겠습니다"
         assert words(actual, SELF_SPEAKER, start, end) == expected
+
+    def mic_status(name: str) -> dict[str, Any]:
+        path = config.paths.resolved_checkpoints_dir / name / "mic_transcription.json"
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    for name in ("clean", "leaked"):
+        state = mic_status(name)
+        assert state["status"] == "complete" and not state.get("uncovered_intervals")
+    assert events == []
+
+    # 같은 음원과 실제 MLX 인식 결과를 재사용하고 마지막 마이크 응답만 누락시킨다.
+    async def omit_last_mic_turn(
+        _path: Path, *, remote_recording_track: bool, **_kwargs: Any
+    ) -> TranscriptResult:
+        speaker = None if remote_recording_track else SELF_SPEAKER
+        rows = [
+            segment
+            for segment in actual.segments
+            if segment.speaker == speaker and (remote_recording_track or segment.start < 18)
+        ]
+        return replace(actual, segments=rows, full_text=" ".join(row.text for row in rows))
+
+    monkeypatch.setattr(pipeline, "_transcribe_wav", omit_last_mic_turn)
+    incomplete = await transcribe("missing", mixed)
+    assert not words(incomplete, SELF_SPEAKER, 18, 36)
+    state = mic_status("missing")
+    assert state["status"] == "partial"
+    assert state["speech_detected"]
+    intervals = state["uncovered_intervals"]
+    assert len(intervals) == 1
+    start, end = intervals[0]
+    assert 18 < start <= 23.75 <= end
+    assert events == []

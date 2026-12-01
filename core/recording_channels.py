@@ -8,10 +8,11 @@ import os
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     import numpy as np
+    import torch
     from numpy.typing import NDArray
     from soundfile import SoundFile
 
@@ -35,6 +36,7 @@ class PreparedRecordingTrack:
     clip_timestamps: tuple[float, ...]
     active_rms_dbfs: float
     speech_intervals: tuple[tuple[float, float], ...] = ()
+    review_speech_intervals: tuple[tuple[float, float], ...] = ()
 
 
 def matches_track_layout(source: SoundFile) -> bool:
@@ -301,10 +303,11 @@ def prepare_recording_track(
                 output.write(np.clip(samples * gain, -0.98, 0.98))
         path = normalized
     verified_speech: tuple[tuple[float, float], ...] = ()
+    review_speech: list[tuple[float, float]] = []
     if settings.speech_verification:
         # 에너지만으로는 선풍기·키보드·순간 잡음과 말소리를 구별할 수 없다.
         # 작은 목소리를 먼저 보정한 사본에서 검사하고, 원본은 변경하지 않는다.
-        speech = _detect_recording_speech(path, settings.speech_threshold)
+        speech = _detect_recording_speech(path, settings.speech_threshold, review_speech)
         if echo_reduced:
             # 잔향이 증폭 뒤 말소리처럼 들려도 실제 마이크 사본에서 발화 최저 음량을
             # 넘는 부분에만 STT를 허용한다. 조용한 말의 시작·끝을 위한 여백은 보존한다.
@@ -313,6 +316,14 @@ def prepare_recording_track(
         if not speech:
             return None
         verified_speech = tuple(speech)
+        # 누락 안내는 증폭 전에도 음량 기준을 넘은 실제 프레임만 근거로 삼는다.
+        # 전사에 쓰는 450ms 여백이나 문장 사이의 묵음은 포함하지 않는다.
+        edges = np.flatnonzero(np.diff(active, prepend=False, append=False))
+        audible_frames = [
+            (int(start) * frame / rate, min(duration, int(end) * frame / rate))
+            for start, end in edges.reshape(-1, 2)
+        ]
+        review_speech = _supported_speech(_supported_speech(review_speech, speech), audible_frames)
         regions = []
         for left, right in speech:
             if regions and left - regions[-1][1] < settings.silence_gap_seconds:
@@ -328,7 +339,9 @@ def prepare_recording_track(
         f"분리 음성 전처리: {included:.2f}/{duration:.2f}초 전사, "
         f"활성 음량 {active_dbfs:.1f}dBFS, 보정 {gain_db:.1f}dB"
     )
-    return PreparedRecordingTrack(path, times, prepared_dbfs, verified_speech)
+    return PreparedRecordingTrack(
+        path, times, prepared_dbfs, verified_speech, tuple(review_speech)
+    )
 
 
 def _supported_speech(
@@ -350,8 +363,28 @@ def _supported_speech(
     return supported
 
 
-def _detect_recording_speech(path: Path, threshold: float) -> list[tuple[float, float]]:
-    """패키지에 포함된 CPU 모델로 발화를 확인하며 긴 파일도 일정한 메모리로 읽는다."""
+class _SpeechProbabilityCollector:
+    """Silero가 전사용 경계를 정할 때 이미 계산한 프레임별 음성 확률을 보관한다."""
+
+    def __init__(self, model: Any) -> None:
+        self.model = model
+        self.probabilities: list[float] = []
+
+    def reset_states(self) -> None:
+        self.model.reset_states()
+        self.probabilities.clear()
+
+    def __call__(self, samples: torch.Tensor, rate: int) -> torch.Tensor:
+        probability: torch.Tensor = self.model(samples, rate)
+        self.probabilities.append(float(probability.item()))
+        return probability
+
+
+def _detect_recording_speech(
+    path: Path, threshold: float, review: list[tuple[float, float]] | None = None
+) -> list[tuple[float, float]]:
+    """전사용 범위를 반환하고, review를 전달하면 같은 추론에서 확인한 무패딩 범위를 채운다."""
+    import numpy as np
     import soundfile as sf
     import torch
     from silero_vad import get_speech_timestamps, load_silero_vad
@@ -359,6 +392,7 @@ def _detect_recording_speech(path: Path, threshold: float) -> list[tuple[float, 
     from core.whisper_backend import resample_pcm_16khz
 
     model = load_silero_vad()  # 패키지 내부 JIT 가중치만 사용하며 다운로드하지 않는다.
+    collector = _SpeechProbabilityCollector(model) if review is not None else None
     regions: list[tuple[float, float]] = []
     with sf.SoundFile(path) as audio:
         rate = audio.samplerate
@@ -378,7 +412,7 @@ def _detect_recording_speech(path: Path, threshold: float) -> list[tuple[float, 
             with torch.inference_mode():
                 speech = get_speech_timestamps(
                     torch.from_numpy(samples),
-                    model,
+                    collector if collector is not None else model,
                     sampling_rate=detector_rate,
                     threshold=threshold,
                     min_speech_duration_ms=64,
@@ -390,9 +424,29 @@ def _detect_recording_speech(path: Path, threshold: float) -> list[tuple[float, 
                 right = min(stop / rate, offset / rate + interval["end"] / detector_rate)
                 if left < right:
                     regions.append((left, right))
+            if collector is not None and review is not None:
+                # Silero의 표준 음성 임계값 0.5를 넘는 32ms 프레임이 96ms 이상 이어진 범위.
+                # 묵음 연결이나 패딩 없이, 마지막 부분 프레임도 원본 길이까지만 쓴다.
+                confident = np.asarray(collector.probabilities) >= 0.5
+                edges = np.flatnonzero(np.diff(confident, prepend=False, append=False))
+                for first, end in edges.reshape(-1, 2):
+                    if end - first >= 3:
+                        review.append(
+                            (
+                                offset / rate + int(first) * 0.032,
+                                min(stop / rate, offset / rate + int(end) * 0.032),
+                            )
+                        )
             if stop >= audio.frames:
                 break
             offset += block_size - overlap
+    if review is not None:
+        review[:] = _merge_overlapping_intervals(review)
+    return _merge_overlapping_intervals(regions)
+
+
+def _merge_overlapping_intervals(regions: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """중첩해서 검사한 블록의 구간을 원래 시간축에서 한 번만 센다."""
     merged: list[tuple[float, float]] = []
     for left, right in sorted(regions):
         if merged and left <= merged[-1][1]:
