@@ -32,6 +32,7 @@ class EchoPath:
     taps: NDArray[np.float64]
     start_delay: int
     anchor_delay: int
+    validation_error: float = float("inf")
 
 
 def _fft_size(size: int) -> int:
@@ -226,15 +227,13 @@ def _fit_reflection_clusters(
     return taps
 
 
-def _track_replay_gain(
+def _replay_gain_evidence(
     mic: NDArray[np.float32],
     prediction: NDArray[np.float64],
-    rate: int,
-    training: list[_Window] | None = None,
-) -> NDArray[np.float64]:
-    """예측 신호가 마이크 에너지 대부분을 설명하는 구간을 바탕으로 출력 음량을 추적한다."""
-    frame = max(1, rate // 8)
-    starts = np.arange(0, len(mic), frame)
+    starts: NDArray[np.intp],
+    frame: int,
+) -> tuple[NDArray[np.float64], NDArray[np.bool_]]:
+    """마이크 파형을 설명하는 구간과 해당 재생 이득을 구한다."""
     energy = np.add.reduceat(prediction**2, starts)
     captured = np.add.reduceat(mic.astype(np.float64) ** 2, starts)
     cross = np.add.reduceat(mic * prediction, starts)
@@ -246,6 +245,19 @@ def _track_replay_gain(
         & (gain >= 0.25)
         & (gain <= 4.0)
     )
+    return gain, valid
+
+
+def _track_replay_gain(
+    mic: NDArray[np.float32],
+    prediction: NDArray[np.float64],
+    rate: int,
+    training: list[_Window] | None = None,
+) -> NDArray[np.float64]:
+    """예측 신호가 마이크 에너지 대부분을 설명하는 구간을 바탕으로 출력 음량을 추적한다."""
+    frame = max(1, rate // 8)
+    starts = np.arange(0, len(mic), frame)
+    gain, valid = _replay_gain_evidence(mic, prediction, starts, frame)
     if training is not None:
         # 검증 파형은 이득 보간의 기준점으로도 쓰지 않는다.
         valid &= np.logical_or.reduce(
@@ -367,8 +379,143 @@ def _validated_path(
             and np.mean(errors) < (0.06 if strict else 0.52)
             and max(errors) <= (0.12 if strict else 0.80)
         ):
-            best_path, best_error = EchoPath(taps, start_delay, delay), error
+            best_path, best_error = EchoPath(taps, start_delay, delay, error), error
     return best_path
+
+
+def _refine_clock(
+    mic: NDArray[np.float32],
+    reference: NDArray[np.float32],
+    train: list[_Window],
+    width: int,
+    path: EchoPath,
+    center: float,
+    offset: float,
+    slope: float,
+) -> tuple[float, float]:
+    """훈련 파형의 잔차를 이용해 정수 상관 피크의 위상·기울기를 샘플 미만으로 맞춘다."""
+    history = len(reference) - len(mic)
+    # 전체 발화의 시간 범위는 유지하면서 작은 훈련 행렬만 만든다.
+    step = max(1, (len(train) * width + 3071) // 3072)
+    samples = (np.array([w.start for w in train])[:, None] + np.arange(0, width, step)).ravel()
+    scale = max(width, float(np.max(abs(samples - center))))
+    magnitude = np.abs(path.taps)
+    peaks = np.flatnonzero(magnitude >= max(1e-5, 0.015 * float(magnitude.max())))
+    if not len(peaks):
+        return offset, slope
+    strongest = peaks[np.argsort(magnitude[peaks])[-12:]]
+    delays = np.unique(np.clip(path.start_delay + strongest[:, None] + [-1, 0, 1], 0, history))
+    relative = (samples[:, None] - center + path.anchor_delay - delays) / scale
+    base = history + samples[:, None] - delays
+    target = mic[samples].astype(np.float64)
+    for _ in range(7):
+        positions = base - (offset + slope * scale * relative)
+        lower = np.floor(positions).astype(np.intp)
+        left = reference[np.clip(lower, 0, len(reference) - 1)].astype(np.float64)
+        gradient = reference[np.clip(lower + 1, 0, len(reference) - 1)] - left
+        basis = left + (positions - lower) * gradient
+        gram = basis.T @ basis
+        gram.flat[:: len(gram) + 1] += 1e-8 * max(1e-9, float(np.trace(gram)) / len(gram))
+        taps = np.linalg.solve(gram, basis.T @ target)
+        residual = target - basis @ taps
+        # 방의 전달 계수만 바꿔 설명되는 성분을 제외하고 두 시계 변수의 잔차를 푼다.
+        clock = -np.stack((gradient @ taps, (gradient * relative) @ taps), axis=1)
+        clock -= basis @ np.linalg.solve(gram, basis.T @ clock)
+        normal = clock.T @ clock
+        if np.linalg.eigvalsh(normal)[0] <= 1e-12:
+            break
+        delta = np.linalg.solve(normal, clock.T @ residual)
+        change = float(np.max(np.abs(delta)))
+        if not np.isfinite(change) or change > 2:
+            break
+        offset += float(delta[0])
+        slope += float(delta[1]) / scale
+        if change < 1e-4:
+            break
+    return offset, slope
+
+
+def _validated_clock_path(
+    mic: NDArray[np.float32],
+    reference: NDArray[np.float32],
+    rate: int,
+    windows: list[_Window],
+    previous: list[EchoPath],
+) -> tuple[EchoPath, NDArray[np.float32]] | None:
+    """재생과 마이크 사이의 선형 클록 차이가 반복 측정될 때 재생 기준만 정렬한다."""
+    if len(windows) < 6 or max(w.delay for w in windows) - min(w.delay for w in windows) < 3:
+        return None
+    width = min(rate // 2, 12000)
+    if width < rate // 2:
+        # 높은 샘플률에서는 반 초 동안 수 샘플이 밀려 광대역 상관 피크가 퍼진다.
+        starts = sorted(
+            {s for w in windows for s in range(w.start, w.start + rate // 2 - width + 1, width)}
+        )
+        first = windows[0]
+        windows = [
+            w
+            for w in _match_windows(mic, reference, rate, width, starts)
+            if w.sign == first.sign and abs(w.delay - first.delay) <= rate // 250
+        ]
+        if len(windows) < 6:
+            return None
+    rank = max(6, (len(windows) + 1) // 2)
+    cutoff = sorted((w.correlation for w in windows), reverse=True)[rank - 1]
+    clear = [w for w in windows if w.correlation >= max(0.5**0.5, cutoff)]
+    if len(clear) < 6:
+        return None
+    centers = np.array([w.start + width / 2 for w in clear])
+    delays = np.array([w.delay for w in clear])
+    # 검증 창의 지연이나 마이크 파형은 기울기를 맞추는 데 사용하지 않는다.
+    center = float(centers[::2].mean())
+    time = centers[::2] - center
+    if np.ptp(time) < 2 * rate:
+        return None
+    mean_delay = float(delays[::2].mean())
+    slope = float(time @ (delays[::2] - mean_delay) / (time @ time))
+    predicted = mean_delay + slope * (centers - center)
+    # 불연속 장치 전환이나 상관 피크의 반올림 흔들림에 시계 보정을 적용하지 않는다.
+    if (
+        abs(slope) > 0.0005
+        or abs(slope) * np.ptp(time) < 3
+        or np.max(abs(predicted - delays)) > 1.5
+    ):
+        return None
+    anchor = round(mean_delay)
+    history = len(reference) - len(mic)
+    positions = np.arange(len(reference), dtype=np.float64)
+    origin = center + history - anchor
+    anchors = [_Window(w.start, anchor, w.sign, w.correlation) for w in clear]
+
+    def fit(offset: float, skew: float) -> tuple[EchoPath, NDArray[np.float32]] | None:
+        # 외삽한 직접음도 설정한 탐색 지연 안에 있어야 한다.
+        endpoints = anchor + offset + skew * (np.array([0, len(mic) - 1]) - center)
+        if abs(skew) > 0.0005 or np.min(endpoints) < 0 or np.max(endpoints) > history:
+            return None
+        shift = offset + skew * (positions - origin)
+        aligned = np.interp(positions - shift, positions, reference, left=0, right=0).astype(
+            np.float32
+        )
+        path = _validated_path(mic, aligned, rate, anchors, previous, width, strict=True)
+        return (path, aligned) if path is not None else None
+
+    offset = mean_delay - anchor
+    initial = fit(offset, slope)
+    if initial is None:
+        return None
+    try:
+        refined_offset, refined_slope = _refine_clock(
+            mic, reference, clear[::2], width, initial[0], center, offset, slope
+        )
+        if (refined_offset, refined_slope) == (offset, slope):
+            return initial
+        refined = fit(refined_offset, refined_slope)
+    except np.linalg.LinAlgError:
+        # 시계 정밀화가 수치적으로 불안정해도 이미 독립 검증한 경로는 쓸 수 있다.
+        return initial
+    if refined is not None and refined[0].validation_error < initial[0].validation_error:
+        return refined
+    return initial
 
 
 def _align_replayed_path(
@@ -397,11 +544,49 @@ def _align_replayed_path(
     return best_shift
 
 
+def _direct_replay_windows(
+    mic: NDArray[np.float32],
+    reference: NDArray[np.float32],
+    windows: list[_Window],
+    width: int,
+) -> list[_Window]:
+    """차분에서 찾은 지연이 같은 창의 마이크 원파형 에너지도 설명하는지 확인한다."""
+    history = len(reference) - len(mic)
+    direct = []
+    for window in windows:
+        if window.correlation**2 < 0.5:
+            continue
+        start = history + window.start - window.delay
+        played = reference[start : start + width]
+        raw = mic[window.start : window.start + width]
+        cross = float(np.dot(played, raw))
+        power = float(np.dot(played, played)) * float(np.dot(raw, raw))
+        if window.sign * cross > 0 and cross**2 >= _MIN_EXPLAINED_POWER * power:
+            direct.append(window)
+    return direct
+
+
+def _replay_still_present(
+    mic: NDArray[np.float32], prediction: NDArray[np.float64], rate: int
+) -> bool:
+    """이전 녹음 구간에서 얻은 경로가 실제 출력할 구간에서도 관측되는지 확인한다."""
+    width = max(1, rate // 8)
+    length = len(mic) // width * width
+    if not length:
+        return False
+    _, valid = _replay_gain_evidence(
+        mic[:length], prediction[:length], np.arange(0, length, width), width
+    )
+    return bool(np.any(valid))
+
+
 def suppress_recording_echo(
     mic: NDArray[np.float32],
     reference: NDArray[np.float32],
     rate: int,
     previous: list[EchoPath] | None = None,
+    *,
+    confirm_from: int | None = None,
 ) -> tuple[NDArray[np.float32], bool]:
     """검증된 재생 필터를 시간별로 선택하고 독립된 마이크 발화는 그대로 유지한다."""
     coarse_width = rate // 2
@@ -410,6 +595,7 @@ def suppress_recording_echo(
     groups = _delay_groups(_match_windows(mic, reference, rate, coarse_width), rate)
     history = len(reference) - len(mic)
     paths: list[EchoPath] = []
+    predictions = []
     for windows in groups:
         width = coarse_width
         if len(windows) < _MIN_WINDOWS:
@@ -419,7 +605,17 @@ def suppress_recording_echo(
             windows = _short_windows(mic, reference, rate, windows, width)
             if len(windows) < _MIN_WINDOWS:
                 continue
-        path = _validated_path(mic, reference, rate, windows, paths + (previous or []), width)
+        prior = paths + (previous or [])
+        clock_path = (
+            _validated_clock_path(mic, reference, rate, windows, prior)
+            if width == coarse_width
+            else None
+        )
+        path_reference = reference
+        if clock_path is None:
+            path = _validated_path(mic, reference, rate, windows, prior, width)
+        else:
+            path, path_reference = clock_path
         if path is None and width == coarse_width:
             # 강한 겹말이 전체 경로를 탈락시켰을 수 있다. 같은 지연에서 재생 차분이
             # 마이크 차분 에너지의 절반 이상을 설명하는 상위 절반의 창을 쓴다.
@@ -432,8 +628,22 @@ def suppress_recording_echo(
                 path = _validated_path(
                     mic, reference, rate, clear, paths + (previous or []), width, strict=True
                 )
+            if path is None:
+                # 저음 겹말은 차분 상관이 높아도 원파형 에너지를 크게 바꾼다.
+                # 직접음이 확인된 창만 골라도 학습·검증 구간과 잔차 한도는 동일하다.
+                direct = _direct_replay_windows(mic, reference, windows, width)
+                if _MIN_WINDOWS <= len(direct) < len(windows) and direct != clear:
+                    path = _validated_path(
+                        mic, reference, rate, direct, paths + (previous or []), width, strict=True
+                    )
         if path is not None:
+            prediction = _predict(path_reference, path.taps, path.start_delay, history, len(mic))
+            if confirm_from is not None and not _replay_still_present(
+                mic[confirm_from:], prediction[confirm_from:], rate
+            ):
+                continue
             paths.append(path)
+            predictions.append(prediction)
     if not paths:
         return mic, False
     if previous is not None:
@@ -449,12 +659,10 @@ def suppress_recording_echo(
     mic_power = np.add.reduceat(cleaned**2, boundaries)
     quiet_mic = mic_power <= pcm_floor_power
     errors = [mic_power]
-    predictions = []
-    for path in paths:
-        estimate = _predict(reference, path.taps, path.start_delay, history, len(mic))
-        estimate = _track_replay_gain(mic, estimate, rate)
+    for index, prediction in enumerate(predictions):
+        estimate = _track_replay_gain(mic, prediction, rate)
+        predictions[index] = estimate
         errors.append(np.add.reduceat((mic - estimate) ** 2, boundaries))
-        predictions.append(estimate)
     chosen = np.argmin(errors, axis=0)
     chosen[quiet_mic] = 0
     for index, estimate in enumerate(predictions, 1):

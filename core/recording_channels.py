@@ -167,22 +167,34 @@ def extract_recording_tracks(
                 # 경계 직전 기기 지연이 바뀌거나 마지막 블록이 짧아도 양쪽에서
                 # 검증 구간을 확보한다. 중앙 구간만 기록해 샘플이 겹치지 않는다.
                 context = 3 * source.samplerate
-                left = max(0, start - context)
                 right = min(source.frames, stop + context)
+                # 끝에 수 초만 남아도 두 트랙의 속도 차이를 측정할 시간은 확보한다.
+                # 추가로 읽는 앞부분은 분석에만 사용하고 아래에서 원래 경계로 자른다.
+                local_left = max(0, start - context)
+                # 원래의 초 단위 격자를 지켜 파일 끝의 불완전한 20ms 무음 프레임도 보호한다.
+                extended_left = (right // source.samplerate - 12) * source.samplerate
+                left = max(0, min(local_left, extended_left))
                 ref_start = max(0, left - delay)
                 source.seek(ref_start)
                 audio = source.read(right - ref_start, dtype="float32", always_2d=True)
                 reference = np.pad(audio[:, SYSTEM_CHANNEL], (delay - (left - ref_start), 0))
-                cleaned, applied = suppress_recording_echo(
-                    audio[left - ref_start :, MIC_CHANNEL],
-                    reference,
-                    source.samplerate,
-                    previous_paths,
-                )
+                # 긴 문맥의 경로가 현재 출력에서 확인되지 않으면 최근 장치 전환을 고려해
+                # 가까운 문맥으로 다시 맞춘다. 두 후보 모두 실제 출력에서도 검증한다.
+                analysis_starts = (left, local_left) if left < local_left else (left,)
+                for analysis_left in analysis_starts:
+                    cleaned, applied = suppress_recording_echo(
+                        audio[analysis_left - ref_start :, MIC_CHANNEL],
+                        reference[analysis_left - left :],
+                        source.samplerate,
+                        previous_paths,
+                        confirm_from=start - analysis_left if left < local_left else None,
+                    )
+                    if applied:
+                        break
                 block = audio[start - ref_start : stop - ref_start]
                 # PCM16으로 내림 저장할 때 FFT 수치 오차가 1 LSB의 잡음이 되지 않게 한다.
                 block[:, MIC_CHANNEL] = (
-                    np.rint(cleaned[start - left : stop - left] * 32768) / 32768
+                    np.rint(cleaned[start - analysis_left : stop - analysis_left] * 32768) / 32768
                 )
                 echo_blocks += int(applied)
             else:
