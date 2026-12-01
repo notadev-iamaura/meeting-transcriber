@@ -108,7 +108,7 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
 
     def prepare(path: Path, *_args: Any) -> PreparedRecordingTrack:
         """실제 모델 없이 감지된 구간을 고정한다."""
-        return PreparedRecordingTrack(path, (1.0, 4.0), -24.0)
+        return PreparedRecordingTrack(path, (1.0, 4.0), -24.0, ((1.0, 4.0),), ((1.0, 4.0),))
 
     monkeypatch.setattr("core.mic_transcription.prepare_recording_track", prepare)
     monkeypatch.setattr("core.pipeline.prepare_recording_track", prepare)
@@ -474,14 +474,27 @@ async def test_status_survives_process_reload_and_corrupt_or_symlink_state_is_bl
     assert target.read_text() == '{"status":"empty"}'
 
 
-async def test_completed_journal_replay_is_idempotent(env: Any) -> None:
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_completed_journal_replay_is_idempotent(env: Any, legacy: bool) -> None:
     """게시·색인 완료 후 DB 완료 전 종료된 작업은 추론 없이 완료를 회복한다."""
     await env.pipeline.retry_mic(env.audio, env.mid, stt_model=env.config.stt.model_name)
     before = env.source.read_bytes()
+    if legacy:
+        journal_path = env.cp / "mic_retry.json"
+        journal = json.loads(journal_path.read_text())
+        journal["version"] = 1
+        journal.pop("decode_intervals")
+        journal.pop("review_speech_intervals")
+        journal["speech_intervals"] = [[1, 4], [8, 10]]
+        atomic_write_json_pinned(journal_path, journal)
     await env.pipeline.retry_mic(env.audio, env.mid, stt_model=env.config.stt.model_name)
     assert env.source.read_bytes() == before
     env.pipeline._transcribe_wav.assert_awaited_once()
     env.reindex.assert_awaited_once()
+    report = json.loads((env.cp / "mic_transcription.json").read_text())
+    assert report["version"] == (1 if legacy else 2)
+    if legacy:
+        assert report["status"] == "partial" and report["uncovered_intervals"] == [[8.0, 10.0]]
 
 
 async def test_failed_retry_is_not_reconciled_by_old_completed_pipeline(env: Any) -> None:
@@ -522,11 +535,11 @@ async def test_startup_recovers_inflight_mic_job_as_same_intent(env: Any) -> Non
 async def test_one_of_four_missing_is_partial_before_remote_stt(
     env: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """4개 중 1개만 빠져도 상대 전사 전에 경고하고 음성 없는 중간 공백은 제외한다."""
+    """상대 전사 전에 실제 누락 구간을 보존하고 전역 경고를 보내지 않는다."""
     speech = ((1, 3), (10, 13), (20, 23), (29, 31))
     monkeypatch.setattr(
         "core.pipeline.prepare_recording_track",
-        lambda path, *_args: PreparedRecordingTrack(path, (1, 31), -24, speech),
+        lambda path, *_args: PreparedRecordingTrack(path, (1, 31), -24, speech, speech),
     )
     events: list[dict[str, Any]] = []
 
@@ -543,7 +556,9 @@ async def test_one_of_four_missing_is_partial_before_remote_stt(
                 "ko",
                 str(path),
             )
-        assert events[0]["status"] == "partial"
+        state = json.loads((env.cp / "mic_transcription.json").read_text())
+        assert state["status"] == "partial" and state["uncovered_intervals"] == [[20.0, 23.0]]
+        assert state["version"] == 2 and not events
         return TranscriptResult([TranscriptSegment("상대 발화", 20, 23)], "상대", "ko", str(path))
 
     async def notify(event: dict[str, Any]) -> None:
@@ -582,6 +597,81 @@ def test_coverage_uses_only_verified_speech_and_tolerates_timestamp_edges(env: A
     ]
 
 
+def test_review_threshold_counts_only_uncovered_voiced_time(env: Any) -> None:
+    settings = env.config.recording.split_track_processing
+    # 증거가 중복되거나 어절 사이에 쉼이 있어도 같은 초를 두 번 더하지 않는다.
+    sparse = ((1, 1.30), (1.05, 1.25), (1.55, 1.85), (2.1, 2.39))
+    assert uncovered_mic_speech(sparse, [], settings) == []
+    phrase = ((1, 1.35), (1.5, 1.85), (2.0, 2.35))
+    assert uncovered_mic_speech(phrase, [], settings) == [[1.0, 2.35]]
+    assert uncovered_mic_speech(phrase, [{"start": 1.5, "end": 1.85}], settings) == []
+    assert uncovered_mic_speech(
+        phrase, [], settings, include_boundary_audio=True, decode_intervals=((0.6, 2.75),)
+    ) == [[0.6, 2.75]]
+
+
+def test_caption_edges_do_not_combine_to_invent_a_missing_phrase(env: Any) -> None:
+    settings = env.config.recording.split_track_processing
+    rows = [{"start": 2.9, "end": 3.6}, {"start": 5.6, "end": 6.3}]
+    decode = ((1.5, 8.0),)
+
+    def gaps(speech: Any, captions: Any = rows) -> list[list[float]]:
+        return uncovered_mic_speech(speech, captions, settings, decode_intervals=decode)
+
+    assert gaps(((2.04, 3.66), (3.72, 4.50), (4.704, 6.36))) == []
+    assert gaps(((2.04, 3.66), (3.72, 4.96), (5.14, 6.36))) == [[3.95, 4.96]]
+    assert gaps(((3.72, 6.36),)) == [[3.95, 5.25]]
+    assert gaps(((3.72, 4.3), (4.385, 4.88), (4.965, 6.36))) == [[3.95, 5.25]]
+    assert gaps(((3.72, 4.50), (4.704, 5.25)), rows[:1]) == [[3.95, 5.25]]
+    # 앞뒤 자막의 시각 허용치에만 걸린 실제 중간 발화는 양쪽 자막의 잔여로 볼 수 없다.
+    middle = ((3.72, 4.50), (4.704, 5.28), (5.504, 6.496), (6.70, 8.36))
+    captions = [{"start": 2.0, "end": 4.5}, {"start": 6.70, "end": 9.2}]
+    (detected,) = gaps(middle, captions)
+    assert detected == pytest.approx([4.704, 6.496])
+
+
+@pytest.mark.parametrize(
+    ("split_left", "split_right"), [(False, False), (True, False), (False, True), (True, True)]
+)
+def test_brief_dip_in_captioned_voice_does_not_invent_a_gap(
+    env: Any, split_left: bool, split_right: bool
+) -> None:
+    settings = env.config.recording.split_track_processing
+    captions = [{"start": 0.0, "end": 1.2}, {"start": 3.4, "end": 4.5}]
+    left = [(0.3, 1.85), (1.89, 2.22)] if split_left else [(0.3, 2.22)]
+    right = [(2.44, 2.73), (2.77, 4.5)] if split_right else [(2.44, 4.5)]
+    assert (
+        uncovered_mic_speech(left + right, captions, settings, decode_intervals=((0, 4.5),)) == []
+    )
+
+
+def test_independent_missing_phrase_keeps_voiced_time_near_both_caption_edges(env: Any) -> None:
+    settings = env.config.recording.split_track_processing
+    captions = [{"start": 2, "end": 4.5}, {"start": 6.4, "end": 8.9}]
+    missing = [(4.704, 5.28), (5.504, 6.2)]
+    # 1.5초 발화 안 1.272초가 양쪽 자막의 발화에서 음향적으로 분리돼 있다.
+    flanks = [(3.72, 4.5), (6.4, 8.06)]
+    assert uncovered_mic_speech(flanks + missing, captions, settings) == [[4.704, 6.2]]
+    # 자막을 뒷받침하는 원음 근거가 없으면 기존 시각 허용치를 유지한다.
+    assert uncovered_mic_speech(missing, captions, settings) == []
+
+
+def test_quiet_phrase_can_span_a_pause_only_within_one_uncaptioned_decode_interval(
+    env: Any,
+) -> None:
+    settings = env.config.recording.split_track_processing
+    phrase = ((47.20, 47.84), (48.42, 49.06))
+    padded = ((46.55, 49.95),)
+    assert uncovered_mic_speech(phrase, [], settings, decode_intervals=padded) == [[47.20, 49.06]]
+    # 같은 전사 구간의 양끝에 자막이 있는 경우 각 여백을 합해 1초로 만들지 않는다.
+    rows = [{"start": 45, "end": 46.65}, {"start": 49.65, "end": 51}]
+    assert uncovered_mic_speech(phrase, rows, settings, decode_intervals=padded) == []
+    assert (
+        uncovered_mic_speech(phrase, [], settings, decode_intervals=((47, 48), (48.25, 49.3)))
+        == []
+    )
+
+
 async def test_verified_repeated_mic_responses_survive_transcription(
     env: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -589,7 +679,7 @@ async def test_verified_repeated_mic_responses_survive_transcription(
     speech = ((1, 3), (10, 12), (20, 22))
     monkeypatch.setattr(
         "core.pipeline.prepare_recording_track",
-        lambda path, *_args: PreparedRecordingTrack(path, (1, 22), -24, speech),
+        lambda path, *_args: PreparedRecordingTrack(path, (1, 22), -24, speech, speech),
     )
     pipeline = PipelineManager(env.config, model_manager=ModelLoadManager())
 
@@ -624,10 +714,11 @@ async def test_mic_retry_decodes_gaps_that_were_grouped_with_an_existing_edit(
     source = dict(env.original, utterances=env.original["utterances"] + [old_row])
     atomic_write_json_pinned(env.source, source)
     write_mic_status(env.cp / "mic_transcription.json", "partial", True)
-    speech = ((1, 8), (15, 17))
+    speech = ((1, 8), (14.7, 17.4), (23, 24.1))
+    review = ((1, 8), (15, 17))
     monkeypatch.setattr(
         "core.mic_transcription.prepare_recording_track",
-        lambda path, *_args: PreparedRecordingTrack(path, (1, 17), -24, speech),
+        lambda path, *_args: PreparedRecordingTrack(path, (1, 24.1), -24, speech, review),
     )
     original_audio = env.audio.read_bytes()
 
@@ -637,12 +728,13 @@ async def test_mic_retry_decodes_gaps_that_were_grouped_with_an_existing_edit(
         if prepared_track.clip_timestamps == (1, 17):
             segments = [TranscriptSegment("편집한 발화와 이어진 발화", 1, 8)]
         else:
-            assert prepared_track.clip_timestamps == (3.0, 8.0, 15.0, 17.0)
+            assert prepared_track.clip_timestamps == (3.0, 8.0, 14.7, 17.4)
             if not recognized:
                 raise EmptyTranscriptError("의심 구간에 인식할 텍스트가 없음")
             segments = [
                 TranscriptSegment("빠졌던 마이크 발화", 3.1, 8),
                 TranscriptSegment("별도의 응답", 15.1, 17),
+                TranscriptSegment("문맥 여백에만 있는 결과", 17.1, 17.35),
                 TranscriptSegment("요청 구간 밖의 결과", 19, 20),
             ]
         return TranscriptResult(segments, "응답", "ko", str(path))
@@ -657,6 +749,9 @@ async def test_mic_retry_decodes_gaps_that_were_grouped_with_an_existing_edit(
     )
     assert env.audio.read_bytes() == original_audio
     state = (await request(env, "GET", "mic-transcription")).json()
+    journal = json.loads((env.cp / "mic_retry.json").read_text())
+    assert journal["version"] == 2 and journal["review_speech_intervals"] == [[1, 8], [15, 17]]
+    assert json.loads((env.cp / "mic_transcription.json").read_text())["version"] == 2
     if recognized:
         assert state["status"] == "complete" and state["added_utterances"] == 2
         env.reindex.assert_awaited_once()
@@ -688,7 +783,7 @@ async def test_partial_retry_preserves_all_existing_rows_then_explicit_repeat_is
     speech = ((1, 3), (10, 13), (20, 23), (29, 31))
     monkeypatch.setattr(
         "core.mic_transcription.prepare_recording_track",
-        lambda path, *_args: PreparedRecordingTrack(path, (1, 31), -24, speech),
+        lambda path, *_args: PreparedRecordingTrack(path, (1, 31), -24, speech, speech),
     )
     env.pipeline._transcribe_wav.return_value = TranscriptResult(
         [TranscriptSegment(f"재인식 {left}", left, right) for left, right in speech],
@@ -794,3 +889,231 @@ async def test_generic_retry_keeps_mic_local_snapshot_and_normal_cloud_gate(
         assert response.status_code == 403
         assert env.queue.get_job(env.job_id).status == "failed"
         admission.assert_not_awaited()
+
+
+@pytest.mark.parametrize("omit_middle", [False, True], ids=["all-transcribed", "one-missing"])
+async def test_many_timestamp_edges_do_not_turn_a_meeting_into_a_mic_warning(
+    env: Any, monkeypatch: pytest.MonkeyPatch, omit_middle: bool
+) -> None:
+    """39개 문장의 시각이 조금 밀려도 이미 전사한 문장의 여백은 누락으로 세지 않는다."""
+    rate = 8000
+    confirmed = tuple((2 + 5 * i, 4.5 + 5 * i) for i in range(39))
+    padded = tuple((left - 0.45, right + 0.45) for left, right in confirmed)
+    pcm = np.zeros((198 * rate, 2), dtype=np.int16)
+    for left, right in confirmed:
+        pcm[int(left * rate) : int(right * rate), 0] = 1000
+    with sf.SoundFile(env.audio, "w", samplerate=rate, channels=2, subtype="PCM_16") as wav:
+        wav.comment = RECORDING_TRACK_COMMENT
+        wav.write(pcm)
+    monkeypatch.setattr(
+        "core.pipeline.prepare_recording_track",
+        lambda path, *_: PreparedRecordingTrack(
+            path, tuple(t for span in padded for t in span), -27, padded, confirmed
+        ),
+    )
+    segments = [
+        TranscriptSegment(f"발화 {index}", left + 0.95, right - 0.40)
+        for index, (left, right) in enumerate(confirmed)
+        if not (omit_middle and index == 19)
+    ]
+    env.pipeline._transcribe_wav.return_value = TranscriptResult(
+        segments, " ".join(row.text for row in segments), "ko", str(env.audio)
+    )
+    notify = AsyncMock()
+    await env.pipeline._transcribe_recording_tracks(
+        env.audio,
+        env.pipeline._validate_input(env.audio),
+        selected_model=env.config.stt.model_name,
+        should_cancel=None,
+        mic_status_path=env.cp / "mic_transcription.json",
+        on_mic_status=notify,
+    )
+    state = (await request(env, "GET", "mic-transcription")).json()
+    assert state["status"] == ("partial" if omit_middle else "complete")
+    assert state["uncovered_intervals"] == ([list(confirmed[19])] if omit_middle else [])
+    notify.assert_not_awaited()
+
+
+def _seed_legacy_gap_report(env: Any, intervals: list[list[float]]) -> Path:
+    path = env.cp / "mic_transcription.json"
+    atomic_write_json_pinned(
+        path,
+        {
+            "version": 1,
+            "status": "partial",
+            "speech_detected": True,
+            "uncovered_intervals": intervals,
+            "message": "이전 누락 안내",
+            "model": env.config.stt.model_name,
+        },
+    )
+    return path
+
+
+async def test_old_gap_report_only_dismisses_fully_transcribed_microphone_candidates(
+    env: Any,
+) -> None:
+    path = _seed_legacy_gap_report(env, [[1, 4], [6, 7], [10, 13], [15, 16]])
+    before = path.read_bytes()
+    rows = [
+        {"speaker": speaker, "start": left, "end": right, "text": text}
+        for speaker, left, right, text in (
+            ("나", 1, 3, "직접 편집"),
+            ("나", 3, 4, "이어진 문장"),
+            ("나", 6, 6.99, "일부 겹침"),
+            ("상대", 10, 13, "상대 음성"),
+            ("나", 15, 16, " "),
+        )
+    ]
+    atomic_write_json_pinned(env.source, dict(env.original, utterances=rows))
+    for endpoint in ("mic-transcription", "transcript"):
+        payload = (await request(env, "GET", endpoint)).json()
+        state = payload if endpoint == "mic-transcription" else payload["mic_transcription"]
+        assert state["status"] == "partial" and state["gap_evidence_version"] == 1
+        assert state["recheck_available"] and state["retry_available"]
+        assert state["uncovered_intervals"] == [[6, 7], [10, 13], [15, 16]]
+    assert path.read_bytes() == before
+    env.pipeline._transcribe_wav.assert_not_awaited()
+
+
+@pytest.mark.parametrize("legacy_count,true_gap", [(19, True), (22, False)])
+async def test_old_report_recheck_is_local_idempotent_and_survives_restart(
+    env: Any, monkeypatch: pytest.MonkeyPatch, legacy_count: int, true_gap: bool
+) -> None:
+    path = _seed_legacy_gap_report(env, [[i + 0.1, i + 1.0] for i in range(legacy_count)])
+    rows = [dict(env.original["utterances"][0], speaker="나", start=1, end=4)]
+    atomic_write_json_pinned(env.source, dict(env.original, utterances=rows))
+    minutes = env.cp / "summarize.json"
+    minutes.write_text('{"summary":"직접 편집한 회의록"}')
+    original = [p.read_bytes() for p in (env.source, minutes, env.audio)]
+    calls = []
+    cores = ((1.1, 3.8), (12.0, 15.0)) if true_gap else ((1.1, 3.8),)
+
+    def prepare(wav: Path, *_: Any) -> PreparedRecordingTrack:
+        calls.append(wav.name)
+        return PreparedRecordingTrack(wav, (0, 20), -26, ((0, 20),), cores)
+
+    monkeypatch.setattr("core.mic_transcription.prepare_recording_track", prepare)
+    first, repeat = await asyncio.gather(
+        *[request(env, "POST", "mic-transcription/recheck") for _ in range(2)]
+    )
+    assert first.status_code == repeat.status_code == 200
+    assert calls == ["channel-0.wav"], first.text
+    assert json.loads(path.read_text())["version"] == 2
+    assert [p.read_bytes() for p in (env.source, minutes, env.audio)] == original
+    env.pipeline._transcribe_wav.assert_not_awaited()
+    env.reindex.assert_not_awaited()
+
+    app = FastAPI()
+    app.include_router(router, prefix="/api")
+    app.state.config = env.config
+    queue = JobQueue(Path(env.audio).parent / "jobs.db")
+    queue.initialize()
+    app.state.job_queue = AsyncJobQueue(queue)
+    try:
+        after = (
+            await request(SimpleNamespace(app=app, mid=env.mid), "GET", "mic-transcription")
+        ).json()
+        assert after == first.json() == repeat.json()
+        assert after["status"] == ("partial" if true_gap else "complete")
+        assert after["uncovered_intervals"] == ([[12.0, 15.0]] if true_gap else [])
+        assert not after["recheck_available"]
+    finally:
+        queue.close()
+
+
+@pytest.mark.parametrize(
+    "reason",
+    ["silence", "inference", "gone", "disabled", "queued", "expired", "symlink", "outside"],
+)
+async def test_old_report_recheck_distinguishes_silence_from_unavailable_verification(
+    env: Any, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    path = _seed_legacy_gap_report(env, [[1, 3]])
+    before = path.read_bytes()
+    if reason == "silence":
+        monkeypatch.setattr("core.mic_transcription.prepare_recording_track", lambda *args: None)
+    elif reason == "inference":
+
+        def failed(*args: Any) -> None:
+            raise RuntimeError("오프라인 음성 판정 실패")
+
+        monkeypatch.setattr("core.mic_transcription.prepare_recording_track", failed)
+    elif reason == "gone":
+        env.audio.unlink()
+    elif reason == "disabled":
+        env.config.recording.split_track_processing.speech_verification = False
+    elif reason == "expired":
+        assert env.queue.claim_audio_retention(env.queue.get_job(env.job_id), "2031-04-01", "{}")
+    elif reason == "symlink":
+        target = env.audio.with_name("target.wav")
+        env.audio.rename(target)
+        env.audio.symlink_to(target)
+    elif reason == "outside":
+        job = env.queue.get_job(env.job_id)
+        monkeypatch.setattr(
+            env.queue,
+            "get_job_by_meeting_id",
+            lambda _: SimpleNamespace(
+                id=job.id, status="completed", audio_path=env.audio.parent.parent / "unowned.wav"
+            ),
+        )
+        monkeypatch.setattr(
+            "core.mic_transcription.has_separate_mic_track",
+            lambda _: pytest.fail("허용된 경로 밖의 오디오 헤더 조회"),
+        )
+    else:
+        await request(env, "POST", "mic-transcription/retry")
+        before = path.read_bytes()
+    response = await request(env, "POST", "mic-transcription/recheck")
+    if reason == "silence":
+        assert response.status_code == 200 and response.json()["status"] == "no_speech"
+        assert (
+            not response.json()["speech_detected"] and not response.json()["uncovered_intervals"]
+        )
+    else:
+        assert response.status_code >= 400
+        assert path.read_bytes() == before
+    if reason in {"outside", "expired", "symlink", "gone", "disabled"}:
+        state = (await request(env, "GET", "mic-transcription")).json()
+        assert not state["recheck_available"] and state["uncovered_intervals"] == [[1, 3]]
+    if reason == "queued":
+        state = (await request(env, "GET", "mic-transcription")).json()
+        assert state["status"] == "retry_queued" and not state["uncovered_intervals"]
+        env.queue.force_set_status(env.job_id, JobStatus.FAILED)
+        state = (await request(env, "GET", "mic-transcription")).json()
+        assert state["status"] == "retry_failed" and state["retry_available"]
+    env.pipeline._transcribe_wav.assert_not_awaited()
+
+
+async def test_legacy_candidates_covered_by_edits_do_not_become_verified_complete(
+    env: Any,
+) -> None:
+    path = _seed_legacy_gap_report(env, [[1, 3]])
+    before = path.read_bytes()
+    row = dict(env.original["utterances"][0], speaker="나", start=0.5, end=4)
+    atomic_write_json_pinned(env.source, dict(env.original, utterances=[row]))
+    state = (await request(env, "GET", "mic-transcription")).json()
+    assert state["status"] == "unknown" and state["gap_evidence_version"] == 1
+    assert state["uncovered_intervals"] == [] and state["recheck_available"]
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("cores,expected", [(((10.0, 13.0),), "empty"), ((), "partial")])
+async def test_recheck_without_transcribed_self_preserves_ambiguous_legacy_result(
+    env: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    cores: tuple[tuple[float, float], ...],
+    expected: str,
+) -> None:
+    path = _seed_legacy_gap_report(env, [[10, 13]])
+    before = path.read_bytes()
+    monkeypatch.setattr(
+        "core.mic_transcription.prepare_recording_track",
+        lambda wav, *_: PreparedRecordingTrack(wav, (8, 15), -25, ((8, 15),), cores),
+    )
+    response = await request(env, "POST", "mic-transcription/recheck")
+    assert response.status_code == (200 if expected == "empty" else 409)
+    assert (await request(env, "GET", "mic-transcription")).json()["status"] == expected
+    if expected == "partial":
+        assert path.read_bytes() == before

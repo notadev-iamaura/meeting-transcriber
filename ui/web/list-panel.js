@@ -25,6 +25,8 @@
         var ListPanel = (function () {
             var _meetings = [];           // 전체 회의 목록 데이터
             var _activeId = null;         // 현재 활성화된 회의 ID
+            var _seenMicWarnings = new Map();
+            var _pendingMicWarnings = new Map();
             var _listEl = null;           // #listContent 엘리먼트
             var _searchEl = null;         // #listSearchInput 엘리먼트
             var _sortEl = null;           // #listSortSelect 엘리먼트
@@ -204,11 +206,18 @@
                 document.addEventListener("ws:mic_transcription_warning", function (event) {
                     var detail = event.detail || {};
                     if (!detail.meeting_id || !micWarning) return;
-                    // 상세 화면에서는 같은 이벤트를 받아 전용 상태·복구 버튼을 갱신한다.
-                    if (_activeId === detail.meeting_id) return;
-                    micWarning.dataset.meetingId = detail.meeting_id;
-                    App.safeText(document.getElementById("micGlobalWarningMessage"), detail.message || "마이크 음성을 감지했지만 텍스트를 만들지 못했습니다. 해당 회의에서 처리 상태를 확인해 주세요.");
-                    micWarning.hidden = false;
+                    if (!["empty", "low_volume", "retry_failed"].includes(detail.status)) return;
+                    var id = detail.meeting_id;
+                    var stamp = JSON.stringify([detail.job_id, detail.status]);
+                    var seen = _seenMicWarnings.get(id);
+                    try { seen = seen || sessionStorage.getItem("recap.micWarning." + id); } catch (_) {}
+                    if (seen === stamp) return;
+                    if (_activeId === id) {
+                        _acknowledgeMicWarning(id, stamp);
+                        return;
+                    }
+                    _pendingMicWarnings.set(id, { stamp: stamp, message: detail.message });
+                    _renderPendingMicWarning();
                 });
                 if (micWarningOpen) micWarningOpen.addEventListener("click", function () {
                     if (micWarning.dataset.meetingId) {
@@ -216,7 +225,16 @@
                     }
                 });
                 if (micWarningClose) micWarningClose.addEventListener("click", function () {
-                    micWarning.hidden = true;
+                    _acknowledgeMicWarning(micWarning.dataset.meetingId, micWarning.dataset.stamp);
+                    _renderPendingMicWarning();
+                });
+                document.addEventListener("ws:pipeline_status", function (event) {
+                    var detail = event.detail || {};
+                    if (!detail.meeting_id || detail.step !== "transcribe" || detail.status !== "transcribing") return;
+                    _seenMicWarnings.delete(detail.meeting_id);
+                    _pendingMicWarnings.delete(detail.meeting_id);
+                    try { sessionStorage.removeItem("recap.micWarning." + detail.meeting_id); } catch (_) {}
+                    _renderPendingMicWarning();
                 });
                 document.addEventListener("ws:job_completed", function () {
                     loadMeetings({ preserveLoaded: true });
@@ -1518,14 +1536,41 @@
                 _syncSelectionUI();
             }
 
+            function _acknowledgeMicWarning(id, stamp) {
+                _pendingMicWarnings.delete(id);
+                _seenMicWarnings.set(id, stamp);
+                try { sessionStorage.setItem("recap.micWarning." + id, stamp); } catch (_) {}
+            }
+
+            function _renderPendingMicWarning() {
+                var warning = document.getElementById("micGlobalWarning");
+                if (!warning) return;
+                var entry = _pendingMicWarnings.entries().next();
+                if (!/^\/app\/?$/.test(window.location.pathname) || entry.done) {
+                    warning.hidden = true;
+                    return;
+                }
+                var id = entry.value[0];
+                var issue = entry.value[1];
+                if (!warning.hidden && warning.dataset.meetingId === id && warning.dataset.stamp === issue.stamp) return;
+                var meeting = _meetings.find(function (item) { return item.meeting_id === id; });
+                warning.dataset.meetingId = id;
+                warning.dataset.stamp = issue.stamp;
+                App.safeText(warning.querySelector("strong"), (meeting && meeting.title || id) + " · 마이크 전사 확인");
+                App.safeText(document.getElementById("micGlobalWarningMessage"), issue.message ||
+                    "마이크 음성을 전사하지 못했습니다. 해당 회의에서 처리 상태를 확인해 주세요.");
+                warning.hidden = false;
+            }
+
             /**
              * 활성 항목을 설정한다 (하이라이트).
              * @param {string} meetingId - 활성화할 회의 ID (null이면 해제)
              */
             function setActive(meetingId) {
                 _activeId = meetingId;
-                var warning = document.getElementById("micGlobalWarning");
-                if (warning && warning.dataset.meetingId === meetingId) warning.hidden = true;
+                var issue = _pendingMicWarnings.get(meetingId);
+                if (issue) _acknowledgeMicWarning(meetingId, issue.stamp);
+                _renderPendingMicWarning();
                 // 라우팅 active 표시. 다중 선택의 aria-checked 와는 별도 차원.
                 var items = _listEl.querySelectorAll(".meeting-item");
                 items.forEach(function (item) {

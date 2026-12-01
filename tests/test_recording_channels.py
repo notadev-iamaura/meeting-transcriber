@@ -424,6 +424,7 @@ def test_sparse_mic_gets_normalized_with_original_timestamps_and_silence_skipped
     )
     assert track is not None and track.path != path
     assert track.clip_timestamps == pytest.approx((79.55, 81.45), abs=0.025)
+    assert track.review_speech_intervals == ()
     normalized, rate = sf.read(track.path)
     assert rate == 16000 and len(normalized) == len(signal)
     assert not normalized[: 79 * rate].any()
@@ -467,7 +468,9 @@ def test_speech_free_noise_is_not_sent_to_whisper(
     sf.write(path, noise, 16000)
     seen = []
 
-    def detect(path: Path, threshold: float) -> list[tuple[float, float]]:
+    def detect(
+        path: Path, threshold: float, _review: list[tuple[float, float]]
+    ) -> list[tuple[float, float]]:
         samples, _ = sf.read(path)
         seen.append(float(np.sqrt(np.mean(samples**2))))
         assert threshold == 0.20
@@ -476,6 +479,50 @@ def test_speech_free_noise_is_not_sent_to_whisper(
     monkeypatch.setattr("core.recording_channels._detect_recording_speech", detect)
     assert prepare_recording_track(path, SplitTrackProcessingConfig(), -40) is None
     assert len(seen) == 1 and seen[0] > 0.04
+
+
+@pytest.mark.parametrize("rate", [8000, 16000, 48000])
+def test_review_requires_unpadded_voice_while_quiet_reply_still_reaches_stt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rate: int
+) -> None:
+    """감지된 묵음·약한 소리는 경고 길이에서 빼고 STT 입력의 여백과 짧은 발화는 보존한다."""
+    import silero_vad
+    import soundfile as sf
+    import torch
+
+    audio = np.zeros(round(3.2 * rate), dtype=np.float32)
+    for left, right in ((0.64, 0.78), (0.88, 1.02), (2.112, 2.432)):
+        audio[round(left * rate) : round(right * rate)] = 0.003
+    path = tmp_path / "review.wav"
+    sf.write(path, audio, rate, subtype="PCM_16")
+
+    probabilities = np.full(100, 0.01)
+    probabilities[20:32] = 0.95  # 첫 발화 중 100ms 무음에서도 잠시 높은 확률이 유지된다.
+    probabilities[66:76] = 0.28  # 작은 대답은 전사하고, 약한 단서만으로 누락을 확정하지 않는다.
+    probabilities[69:71] = 0.80
+
+    class Model:
+        calls = 0
+        resets = 0
+
+        def reset_states(self) -> None:
+            self.resets += 1
+
+        def __call__(self, samples: torch.Tensor, sampling_rate: int) -> torch.Tensor:
+            assert len(samples) == round(0.032 * sampling_rate)
+            score = probabilities[self.calls]
+            self.calls += 1
+            return torch.tensor(score)
+
+    model = Model()
+    monkeypatch.setattr(silero_vad, "load_silero_vad", lambda: model)
+    track = prepare_recording_track(path, SplitTrackProcessingConfig(), -40)
+    assert track is not None and model.calls == 100 and model.resets == 1
+    assert len(track.speech_intervals) == 2
+    assert track.speech_intervals[0][0] == pytest.approx(0.64 - 0.45)
+    assert track.speech_intervals[1][0] < 2.112 < 2.432 < track.speech_intervals[1][1]
+    assert track.clip_timestamps[0] < 0.64 < 2.432 < track.clip_timestamps[-1]
+    assert np.allclose(track.review_speech_intervals, [(0.64, 0.78), (0.88, 1.02)])
 
 
 def test_confirmed_very_quiet_speech_is_not_rejected_by_whole_track_volume(
@@ -492,6 +539,36 @@ def test_confirmed_very_quiet_speech_is_not_rejected_by_whole_track_volume(
     track = prepare_recording_track(path, SplitTrackProcessingConfig(max_gain_db=0), -40)
     assert track is not None and track.active_rms_dbfs < -40
     assert track.clip_timestamps == (4.0, 4.4)
+
+
+def test_review_counts_block_overlap_once_and_stops_at_last_sample(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import silero_vad
+    import soundfile as sf
+    import torch
+
+    rate = 16000
+    samples = np.zeros(round(25.123 * rate), dtype=np.float32)
+    samples[22 * rate : 23 * rate] = 0.2
+    samples[round(24.7 * rate) :] = 0.2
+    path = tmp_path / "overlapping-vad.wav"
+    sf.write(path, samples, rate)
+
+    class Model:
+        resets = 0
+
+        def reset_states(self) -> None:
+            self.resets += 1
+
+        def __call__(self, chunk: torch.Tensor, _rate: int) -> torch.Tensor:
+            return (chunk.abs().amax() > 0.1).float()
+
+    model = Model()
+    monkeypatch.setattr(silero_vad, "load_silero_vad", lambda: model)
+    track = prepare_recording_track(path, SplitTrackProcessingConfig(), -40)
+    assert track is not None and model.resets == 2
+    assert np.allclose(track.review_speech_intervals, [(22, 23), (24.7, 25.123)])
 
 
 def test_speech_detector_failure_is_not_silently_treated_as_empty_channel(

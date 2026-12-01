@@ -1784,14 +1784,10 @@ class PipelineManager:
                     mic_status_path, status, detected, model=selected_model, **details
                 )
 
-        async def warn_mic(status: str, **details: Any) -> None:
-            """상대방 전사가 끝나기 전에 관측한 누락을 알리며 기록을 진실 공급원으로 둔다."""
-            message = (
-                PARTIAL_MESSAGE
-                if status == "partial"
-                else "마이크에서 처리할 음성 구간을 찾았지만 내 발화를 전사하지 못했습니다. 회의 처리 후 마이크만 다시 시도할 수 있습니다."
-            )
-            record_mic(status, True, message=message, **details)
+        async def warn_mic(status: str) -> None:
+            """마이크 트랙의 전사가 비었을 때만 회의 밖에도 복구 알림을 보낸다."""
+            message = "마이크에서 처리할 음성 구간을 찾았지만 내 발화를 전사하지 못했습니다. 회의 처리 후 마이크만 다시 시도할 수 있습니다."
+            record_mic(status, True, message=message)
             if on_mic_status is not None:
                 try:
                     await on_mic_status(
@@ -1861,15 +1857,21 @@ class PipelineManager:
                     if channel == MIC_CHANNEL:
                         if result.segments:
                             missing = uncovered_mic_speech(
-                                track.speech_intervals,
+                                track.review_speech_intervals,
                                 [
                                     {"start": segment.start, "end": segment.end}
                                     for segment in result.segments
                                 ],
                                 settings,
+                                decode_intervals=track.speech_intervals,
                             )
                             if missing:
-                                await warn_mic("partial", uncovered_intervals=missing)
+                                record_mic(
+                                    "partial",
+                                    True,
+                                    message=PARTIAL_MESSAGE,
+                                    uncovered_intervals=missing,
+                                )
                             else:
                                 record_mic("complete", True)
                         else:

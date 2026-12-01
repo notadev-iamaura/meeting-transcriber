@@ -138,6 +138,10 @@
             self._micPollTimer = null;
             self._micRequestPending = false;
             self._micRetryObserved = false;
+            self._micReviewOpen = false;
+            self._micRecheckPending = false;
+            self._micRecheckFinished = false;
+            self._micRecheckError = "";
             self._micRequestError = "";
             self._micStatusEpoch = 0;
             self._summaryLoadVersion = 0;
@@ -211,13 +215,17 @@
                 '<section class="mic-transcription-notice" id="viewerMicTranscription" hidden',
                 '         aria-labelledby="viewerMicTitle" role="status" aria-live="polite">',
                 '  <div class="mic-transcription-copy">',
-                '    <strong id="viewerMicTitle"></strong>',
+                '    <strong id="viewerMicTitle" tabindex="-1"></strong>',
                 '    <p id="viewerMicMessage"></p>',
                 '    <details id="viewerMicIntervals" hidden><summary></summary>',
                 '      <ul aria-label="확인이 필요한 마이크 구간"></ul></details>',
                 '    <p class="mic-transcription-error" id="viewerMicError" hidden></p>',
                 '  </div>',
-                '  <button type="button" class="viewer-action-btn" id="viewerMicRetry">내 마이크만 다시 전사</button>',
+                '  <div class="mic-global-actions">',
+                '    <button type="button" class="viewer-action-btn" id="viewerMicRecheck" hidden>현재 기준으로 다시 확인</button>',
+                '    <button type="button" class="viewer-action-btn" id="viewerMicRetry">내 마이크만 다시 전사</button>',
+                '    <button type="button" class="btn-secondary" id="viewerMicReviewClose" hidden>구간 확인 닫기</button>',
+                '  </div>',
                 '</section>',
 
                 // 탭 네비게이션
@@ -331,6 +339,8 @@
                 playbackTrack: document.getElementById("viewerPlaybackTrack"),
                 micError: document.getElementById("viewerMicError"),
                 micRetry: document.getElementById("viewerMicRetry"),
+                micReviewClose: document.getElementById("viewerMicReviewClose"),
+                micRecheck: document.getElementById("viewerMicRecheck"),
                 speakerLegend: document.getElementById("viewerSpeakerLegend"),
                 viewerActions: document.getElementById("viewerActions"),
                 logPanel: document.getElementById("viewerLogPanel"),
@@ -405,13 +415,26 @@
             self._listeners.push({ el: els.playbackTrack, type: "change", fn: onTrackChange });
             els.micRetry.addEventListener("click", onMicRetry);
             self._listeners.push({ el: els.micRetry, type: "click", fn: onMicRetry });
+            var onMicReviewClose = function () {
+                self._micReviewOpen = false;
+                self._micRecheckFinished = false;
+                self._micRecheckError = "";
+                self._renderMicTranscription();
+                self._renderActions(self._lastMeetingData);
+                els.viewerActions.querySelector(".viewer-more-actions summary").focus();
+            };
+            els.micReviewClose.addEventListener("click", onMicReviewClose);
+            self._listeners.push({ el: els.micReviewClose, type: "click", fn: onMicReviewClose });
+            var onMicRecheck = function () { self._recheckMicIntervals(); };
+            els.micRecheck.addEventListener("click", onMicRecheck);
+            self._listeners.push({ el: els.micRecheck, type: "click", fn: onMicRecheck });
             var onMicProgress = function (event) {
                 var detail = event.detail || {};
                 if (detail.meeting_id && detail.meeting_id !== self._meetingId) return;
                 if (event.type === "ws:mic_transcription_warning") {
                     // 먼저 도착한 상태 조회가 방금 받은 누락 경고를 덮지 못하게 한다.
                     self._micStatusEpoch += 1;
-                    self._applyMicTranscription(detail);
+                    if (detail.status !== "partial") self._applyMicTranscription(detail);
                 }
                 self._loadMicTranscription();
             };
@@ -683,16 +706,23 @@
             }
             var status = data.status || "not_applicable";
             var pending = this._micRequestPending || status === "retry_queued" || status === "retrying";
-            var failed = ["empty", "low_volume", "partial", "retry_failed"].indexOf(status) !== -1;
+            var failed = ["empty", "low_volume", "retry_failed"].indexOf(status) !== -1;
+            var rechecking = this._micRecheckPending;
+            var rechecked = this._micRecheckFinished;
+            var reviewing = this._micReviewOpen && !failed &&
+                (status === "partial" || data.recheck_available === true || rechecking || rechecked);
+            var reviewComplete = reviewing && rechecked && ["unknown", "no_speech", "complete"].includes(status);
             var finished = this._micRetryObserved && (status === "complete" || status === "no_speech");
-            var visible = !(this._lastMeetingData && this._lastMeetingData.audio_expired_at) &&
-                (pending || failed || finished || Boolean(this._micRequestError));
+            var visible = !expired &&
+                (pending || failed || reviewing || finished || Boolean(this._micRequestError));
             var uncovered = Array.isArray(data.uncovered_intervals) ? data.uncovered_intervals.filter(function (interval) {
                 return Array.isArray(interval) && interval.length === 2 &&
                     Number.isFinite(interval[0]) && Number.isFinite(interval[1]) &&
                     interval[0] >= 0 && interval[1] > interval[0];
             }) : [];
-            var signature = JSON.stringify([status, pending, visible, data.retry_available, data.message, data.no_new_speech, uncovered, this._micRequestError]);
+            this._micReviewCount = uncovered.length;
+            var error = this._micRequestError || this._micRecheckError;
+            var signature = JSON.stringify([status, pending, visible, reviewing, rechecking, rechecked, data.recheck_available, data.retry_available, data.message, data.no_new_speech, data.gap_evidence_version, uncovered, error]);
             if (signature === this._micNoticeSignature) return;
             this._micNoticeSignature = signature;
             els.micNotice.hidden = !visible;
@@ -702,23 +732,30 @@
                 }
                 return;
             }
-            els.micNotice.classList.toggle("is-error", (!pending && failed) || Boolean(this._micRequestError));
+            els.micNotice.classList.toggle("is-error", (!pending && failed) || Boolean(error));
             els.micNotice.classList.toggle("is-complete", !pending && finished && status === "complete");
-            els.micNotice.setAttribute("aria-busy", pending ? "true" : "false");
+            els.micNotice.setAttribute("aria-busy", pending || rechecking ? "true" : "false");
             els.micTitle.textContent = pending
                 ? (status === "retrying" ? "내 마이크를 다시 전사하고 있습니다" : "내 마이크 재전사를 기다리고 있습니다")
+                : rechecking ? "원음에서 마이크 전사 구간을 확인하고 있습니다"
+                : reviewComplete ? "현재 기준으로 확인할 마이크 구간이 없습니다"
+                : reviewing ? "마이크 전사 구간 확인"
                 : status === "complete" ? (data.no_new_speech ? "새로 추가할 내 발화가 없습니다" : "내 마이크 전사를 반영했습니다")
                 : status === "no_speech" ? "마이크 트랙 확인을 마쳤습니다"
                 : status === "retry_failed" ? "내 마이크 재전사를 완료하지 못했습니다"
-                : status === "partial" ? "내 마이크 발화 일부가 전사되지 않았을 수 있습니다"
                 : "내 마이크 음성이 전사문에 반영되지 않았습니다";
             els.micMessage.textContent = pending
                 ? "마이크 트랙만 처리합니다. 기존 전사문은 계속 확인할 수 있습니다."
+                : rechecking ? "녹음 파일과 기존 전사문을 대조하고 있습니다."
+                : reviewComplete ? "원음과 기존 전사문을 대조했습니다."
+                : reviewing ? (data.gap_evidence_version === 2
+                    ? "마이크 음성으로 추정한 구간 중 전사문이 없는 부분입니다. 원음을 듣고 발화가 빠졌는지 확인할 수 있습니다."
+                    : "이전 분석에서 찾은 추정 구간입니다. 원음을 듣고 발화가 빠졌는지 확인할 수 있습니다.")
                 : data.message || (status === "complete"
                     ? "추가된 발화와 요약 내용을 확인해 주세요."
                     : "마이크에서 음성을 감지했지만 텍스트를 만들지 못했습니다. 마이크 트랙만 다시 전사할 수 있습니다.");
-            els.micError.hidden = !this._micRequestError;
-            els.micError.textContent = this._micRequestError;
+            els.micError.hidden = !error;
+            els.micError.textContent = error;
             els.micIntervals.hidden = pending || status !== "partial" || uncovered.length === 0;
             var self = this;
             var list = els.micIntervals.querySelector("ul");
@@ -737,8 +774,12 @@
                 item.appendChild(button);
                 list.appendChild(item);
             });
-            els.micRetry.hidden = !failed && !pending;
-            els.micRetry.disabled = pending || data.retry_available !== true;
+            els.micReviewClose.hidden = !reviewing || pending || rechecking;
+            els.micRecheck.hidden = !reviewing || pending || (!rechecking && data.recheck_available !== true);
+            els.micRecheck.disabled = rechecking;
+            els.micRecheck.textContent = rechecking ? "구간 확인 중…" : "현재 기준으로 다시 확인";
+            els.micRetry.hidden = !failed && !(reviewing && status === "partial") && !pending;
+            els.micRetry.disabled = pending || rechecking || data.retry_available !== true;
             els.micRetry.textContent = pending ? "재전사 처리 중…" : "내 마이크만 다시 전사";
         };
 
@@ -747,6 +788,15 @@
             var previous = this._micTranscription && this._micTranscription.status;
             var pending = data.status === "retry_queued" || data.status === "retrying";
             if (pending) this._micRetryObserved = true;
+            if (!this._micRecheckPending && previous !== data.status &&
+                data.status !== "partial" && data.recheck_available !== true) {
+                this._micReviewOpen = false;
+                this._micRecheckFinished = false;
+                this._micRecheckError = "";
+            }
+            if ((previous === "retrying" || previous === "retry_queued") && data.status === "partial") {
+                this._micReviewOpen = true;
+            }
             this._micTranscription = data;
             // WebSocket 진행 이벤트에는 원본 검사 결과가 없을 수 있다.
             if (typeof data.split_playback_available === "boolean") {
@@ -769,7 +819,7 @@
 
         ViewerView.prototype._loadMicTranscription = function () {
             var self = this;
-            if (self._destroyed || self._micRequestPending) return Promise.resolve();
+            if (self._destroyed || self._micRequestPending || self._micRecheckPending) return Promise.resolve();
             if (self._micStatusPromise) return self._micStatusPromise;
             var epoch = self._micStatusEpoch;
             self._micStatusPromise = App.apiRequest(
@@ -787,13 +837,44 @@
                     clearTimeout(self._micPollTimer);
                     self._micPollTimer = setTimeout(function () { self._loadMicTranscription(); }, 2000);
                 }
-            }).finally(function () { self._micStatusPromise = null; });
+            }).finally(function () {
+                self._micStatusPromise = null;
+                if (!self._destroyed && epoch !== self._micStatusEpoch) self._loadMicTranscription();
+            });
             return self._micStatusPromise;
+        };
+
+        ViewerView.prototype._recheckMicIntervals = async function () {
+            var self = this;
+            if (self._destroyed || self._micRecheckPending || self._micRequestPending ||
+                !self._micTranscription || self._micTranscription.recheck_available !== true) return;
+            self._micRecheckPending = true;
+            self._micRecheckError = "";
+            var epoch = ++self._micStatusEpoch;
+            self._renderMicTranscription();
+            try {
+                var data = await App.apiRequest("/meetings/" + encodeURIComponent(self._meetingId) +
+                    "/mic-transcription/recheck", { method: "POST" });
+                if (!self._destroyed && epoch === self._micStatusEpoch) {
+                    self._micRecheckFinished = true;
+                    self._applyMicTranscription(data);
+                }
+            } catch (error) {
+                if (!self._destroyed) self._micRecheckError = "구간 확인 실패: " + (error.message || "잠시 후 다시 시도해 주세요.");
+            } finally {
+                self._micRecheckPending = false;
+                if (!self._destroyed) {
+                    self._renderMicTranscription();
+                    if (epoch !== self._micStatusEpoch) self._loadMicTranscription();
+                }
+            }
         };
 
         ViewerView.prototype._retryMicTranscription = async function () {
             var self = this;
-            if (self._destroyed || self._micRequestPending || !self._micTranscription || self._micTranscription.retry_available !== true) return;
+            if (self._destroyed || self._micRequestPending || self._micRecheckPending || !self._micTranscription || self._micTranscription.retry_available !== true) return;
+            self._micRecheckFinished = false;
+            self._micRecheckError = "";
             self._micRequestPending = true;
             self._micRequestError = "";
             self._micStatusEpoch += 1;
@@ -2117,6 +2198,22 @@
             morePanel.appendChild(secondaryGroup);
             morePanel.appendChild(dangerGroup);
             var micState = self._micTranscription;
+            if (!data.audio_expired_at && micState && (micState.status === "partial" || micState.recheck_available === true) && !self._micRequestPending) {
+                var reviewBtn = document.createElement("button");
+                reviewBtn.type = "button";
+                reviewBtn.className = "viewer-action-btn";
+                reviewBtn.textContent = "마이크 전사 구간 확인" + (self._micReviewCount ? " (" + self._micReviewCount + "개)" : "");
+                reviewBtn.setAttribute("aria-controls", "viewerMicTranscription");
+                reviewBtn.setAttribute("aria-expanded", String(self._micReviewOpen));
+                reviewBtn.addEventListener("click", function () {
+                    self._micReviewOpen = true;
+                    self._renderMicTranscription();
+                    reviewBtn.setAttribute("aria-expanded", "true");
+                    more.open = false;
+                    els.micTitle.focus();
+                });
+                secondaryGroup.appendChild(reviewBtn);
+            }
             if (!data.audio_expired_at && micState && micState.retry_available === true && !self._micRequestPending &&
                     (micState.status === "complete" || micState.status === "unknown")) {
                 var micRetryBtn = document.createElement("button");
@@ -3592,7 +3689,7 @@
             var els = self._els;
             options = options || {};
             // 재시도 접수 이전 응답이 새 진행 상태를 덮어쓰지 않도록 전용 상태 조회를 우선한다.
-            if (data.mic_transcription && !self._micRequestPending && !self._micRetryObserved) {
+            if (data.mic_transcription && !self._micTranscription && !self._micRequestPending && !self._micRetryObserved) {
                 self._applyMicTranscription(data.mic_transcription);
             }
 

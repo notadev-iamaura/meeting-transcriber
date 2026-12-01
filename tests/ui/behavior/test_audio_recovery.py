@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import re
 import wave
 
 import pytest
@@ -16,6 +17,19 @@ pytestmark = pytest.mark.ui
 def _control(page: Page, action: str) -> None:
     """제품 API와 분리한 합성 검증 버튼을 누른다."""
     page.locator(f'[data-fixture="{action}"]').click()
+
+
+def _open_mic_review(page: Page, count: int) -> None:
+    page.locator(".viewer-more-actions summary").press("Enter")
+    page.get_by_role("button", name=f"마이크 전사 구간 확인 ({count}개)").press("Enter")
+    expect(page.locator("#viewerMicTitle")).to_be_focused()
+
+
+def _send_event(page: Page, kind: str, data: dict) -> None:
+    page.evaluate(
+        "([kind, detail]) => document.dispatchEvent(new CustomEvent('ws:' + kind, {detail}))",
+        [kind, data],
+    )
 
 
 def test_review_switches_tracks_at_the_same_missing_interval(browser: Browser) -> None:
@@ -35,6 +49,7 @@ def test_review_switches_tracks_at_the_same_missing_interval(browser: Browser) -
                 lambda route: route.fulfill(content_type="audio/wav", body=payload),
             )
             page.goto(f"{fixture.url}/app/viewer/{MEETING_ID}")
+            _open_mic_review(page, 2)
             page.get_by_text("의심 구간 2개 듣기", exact=True).press("Enter")
             track = page.get_by_role("combobox", name="재생 트랙")
             track.select_option("mic")
@@ -82,10 +97,71 @@ def test_global_mic_warning_can_close_or_yield_to_the_meeting_sidebar(browser: B
             page.get_by_role("button", name="마이크 알림 닫기").press("Enter")
             notice = page.locator("#micGlobalWarning")
             expect(notice).to_be_hidden()
-            _control(page, "mic-warning")
+            warning = fixture.mic_state("empty")
+            _send_event(page, "mic_transcription_warning", warning)
+            expect(notice).to_be_hidden()
+            page.reload()
+            expect(page.locator("#listContent .meeting-item").first).to_be_visible()
+            _send_event(page, "mic_transcription_warning", warning)
+            expect(notice).to_be_hidden()
+            _send_event(page, "mic_transcription_warning", {**warning, "meeting_id": "other"})
+            expect(notice).to_be_visible()
+            page.get_by_role("button", name="마이크 알림 닫기").click()
+            _send_event(
+                page,
+                "pipeline_status",
+                {"meeting_id": MEETING_ID, "step": "transcribe", "status": "transcribing"},
+            )
+            _send_event(page, "mic_transcription_warning", warning)
             expect(notice).to_be_visible()
             page.locator(f'.meeting-item[data-meeting-id="{MEETING_ID}"]').click()
             expect(page.locator("#viewerMicTranscription")).to_be_visible()
+            expect(notice).to_be_hidden()
+        finally:
+            context.close()
+
+
+def test_batch_mic_warnings_stay_on_home_and_preserve_each_meeting(browser: Browser) -> None:
+    with audio_recovery_server("complete") as fixture:
+        context = browser.new_context()
+        page = context.new_page()
+        try:
+            page.goto(f"{fixture.url}/app")
+            meeting = page.locator(f'.meeting-item[data-meeting-id="{MEETING_ID}"]')
+            expect(meeting).to_be_visible()
+            notice = page.locator("#micGlobalWarning")
+            for mid in ("meeting_a", "meeting_b", "meeting_a"):
+                _send_event(
+                    page, "mic_transcription_warning", {"meeting_id": mid, "status": "empty"}
+                )
+            expect(notice).to_have_attribute("data-meeting-id", "meeting_a")
+            meeting.click()
+            expect(notice).to_be_hidden()
+            _send_event(
+                page,
+                "mic_transcription_warning",
+                {"meeting_id": "meeting_c", "status": "low_volume"},
+            )
+            _send_event(
+                page,
+                "pipeline_status",
+                {"meeting_id": "meeting_b", "step": "transcribe", "status": "transcribing"},
+            )
+            expect(notice).to_be_hidden()
+            expect(page.locator("#viewerMicTranscription")).to_be_hidden()
+            page.locator("#navHome").click()
+            expect(notice).to_have_attribute("data-meeting-id", "meeting_a")
+            _control(page, "mic-warning")
+            close = notice.get_by_role("button", name="마이크 알림 닫기")
+            close.click()
+            expect(notice).to_contain_text("meeting_c")
+            close.click()
+            expect(notice).to_contain_text("합성 오디오 복구 검증")
+            notice.get_by_role("button", name="해당 회의 확인").click()
+            expect(page).to_have_url(f"{fixture.url}/app/viewer/{MEETING_ID}")
+            expect(page.locator("#viewerMicTranscription")).to_be_visible()
+            expect(notice).to_be_hidden()
+            page.locator("#navHome").click()
             expect(notice).to_be_hidden()
         finally:
             context.close()
@@ -167,15 +243,30 @@ def test_pending_mic_retry_recovers_without_websocket_event(browser: Browser) ->
 
 
 def test_partial_mic_retry_keeps_existing_self_and_remote_speech(browser: Browser) -> None:
-    """일부 누락 경고에서 재시도해도 원래 내 발화·상대방 발화를 그대로 표시한다."""
+    """저장된 일부 누락 후보는 검토를 열 때만 표시하며 재시도 후 양측 원문을 보존한다."""
     with audio_recovery_server("partial") as fixture:
         fixture.mic["uncovered_intervals"].extend([[None, 2], ["bad", 3], [-1, 2], [4, 3]])
         fixture.utterances.append({"speaker": "나", "text": "원래 내 발화", "start": 0, "end": 1})
         context = browser.new_context()
         page = context.new_page()
         try:
-            page.goto(f"{fixture.url}/app/viewer/{MEETING_ID}")
-            expect(page.locator("#viewerMicTitle")).to_contain_text("일부가 전사되지 않았을 수")
+            page.goto(f"{fixture.url}/app")
+            meeting = page.locator(f'.meeting-item[data-meeting-id="{MEETING_ID}"]')
+            expect(meeting).to_be_visible()
+            _send_event(page, "mic_transcription_warning", fixture.mic)
+            expect(page.locator("#micGlobalWarning")).to_be_hidden()
+            meeting.click()
+            expect(page.locator(".utterance-text")).to_have_count(2)
+            notice = page.locator("#viewerMicTranscription")
+            expect(notice).to_be_hidden()
+            _open_mic_review(page, 2)
+            expect(notice).not_to_have_class(re.compile("is-error"))
+            expect(page.locator("#viewerMicMessage")).to_contain_text("이전 분석")
+            page.get_by_role("button", name="구간 확인 닫기").press("Enter")
+            _send_event(page, "mic_transcription_warning", fixture.mic)
+            expect(notice).to_be_hidden()
+            page.reload()
+            _open_mic_review(page, 2)
             intervals = page.locator("#viewerMicIntervals")
             intervals.get_by_text("의심 구간 2개 듣기").click()
             expect(intervals.get_by_role("button")).to_have_text(
@@ -213,6 +304,57 @@ def test_manual_mic_recheck_has_no_false_warning_or_false_addition(
                 "기존 발화와 편집을 그대로 보존"
             )
             expect(page.locator(".utterance-text")).to_have_text(["원래 상대방 발화"])
+        finally:
+            context.close()
+
+
+@pytest.mark.parametrize("rechecked_status", ["partial", "complete"])
+def test_old_gap_review_rechecks_once_and_preserves_existing_text(
+    browser: Browser, rechecked_status: str
+) -> None:
+    with audio_recovery_server("partial") as fixture:
+        fixture.mic.update(gap_evidence_version=1, recheck_available=True)
+        context = browser.new_context()
+        page = context.new_page()
+        held: list[Route] = []
+        try:
+            page.route("**/mic-transcription/recheck", lambda route: held.append(route))
+            page.goto(f"{fixture.url}/app/viewer/{MEETING_ID}")
+            _open_mic_review(page, 2)
+            recheck = page.locator("#viewerMicRecheck")
+            with page.expect_request("**/mic-transcription/recheck"):
+                recheck.click()
+            expect(recheck).to_be_disabled()
+            expect(page.locator("#viewerMicRetry")).to_be_disabled()
+            recheck.dispatch_event("click")
+            assert len(held) == 1 and held[0].request.method == "POST"
+            held.pop().fulfill(status=503, json={"detail": "합성 읽기 오류"})
+            expect(page.locator("#viewerMicError")).to_contain_text("구간 확인 실패")
+            expect(page.locator("#viewerMicIntervals summary")).to_have_text("의심 구간 2개 듣기")
+            with page.expect_request("**/mic-transcription/recheck"):
+                recheck.click()
+            data = fixture.mic_state(rechecked_status)
+            data.update(
+                recheck_available=False,
+                gap_evidence_version=2,
+                uncovered_intervals=[[20, 23]] if rechecked_status == "partial" else [],
+            )
+            fixture.mic = data
+            held.pop().fulfill(json=data)
+            expect(recheck).to_be_hidden()
+            expect(page.locator("#viewerMicError")).to_be_hidden()
+            if rechecked_status == "partial":
+                expect(page.locator("#viewerMicIntervals summary")).to_have_text(
+                    "의심 구간 1개 듣기"
+                )
+                expect(page.locator("#viewerMicMessage")).not_to_contain_text("이전 분석")
+            else:
+                expect(page.locator("#viewerMicTitle")).to_contain_text(
+                    "확인할 마이크 구간이 없습니다"
+                )
+                expect(page.locator("#viewerMicIntervals")).to_be_hidden()
+            expect(page.locator(".utterance-text")).to_have_text(["원래 상대방 발화"])
+            assert fixture.retry_posts == 0
         finally:
             context.close()
 
@@ -274,6 +416,32 @@ def test_late_mic_status_does_not_erase_immediate_warning(browser: Browser) -> N
             held[0].fulfill(json=fixture.mic_state("not_applicable"))
             expect(page.locator("#viewerMicTranscription")).to_be_visible()
             expect(page.locator("#viewerMicTitle")).to_contain_text("반영되지 않았습니다")
+        finally:
+            context.close()
+
+
+def test_stale_transcript_cannot_promote_partial_review_to_failure(browser: Browser) -> None:
+    with audio_recovery_server("partial") as fixture:
+        context = browser.new_context()
+        page = context.new_page()
+        held: list[Route] = []
+        try:
+            page.route("**/transcript", lambda route: held.append(route))
+            page.goto(f"{fixture.url}/app/viewer/{MEETING_ID}")
+            page.locator(".viewer-more-actions summary").click()
+            review = page.get_by_role("button", name="마이크 전사 구간 확인 (2개)")
+            expect(review).to_be_visible()
+            held[0].fulfill(
+                json={
+                    "utterances": fixture.utterances,
+                    "speakers": ["SPEAKER_00"],
+                    "source_stage": "corrected",
+                    "mic_transcription": fixture.mic_state("empty"),
+                }
+            )
+            expect(page.locator(".utterance-text")).to_have_text(["원래 상대방 발화"])
+            expect(page.locator("#viewerMicTranscription")).to_be_hidden()
+            expect(review).to_be_visible()
         finally:
             context.close()
 

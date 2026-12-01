@@ -2996,25 +2996,72 @@ async def _read_meeting_mic_status(config: Any, meeting_id: str, job: Any) -> di
     from core.mic_transcription import mic_transcription_status
     from core.recording_channels import has_separate_mic_track
 
+    source = None
+    if isinstance(getattr(job, "audio_path", None), (str, Path)):
+        try:
+            require_unexpired_audio(job)
+            source = _require_audio_in_config_base(config, Path(job.audio_path))
+        except HTTPException:
+            pass
     try:
-        state = await asyncio.to_thread(mic_transcription_status, config, meeting_id, job)
+        state = await asyncio.to_thread(
+            mic_transcription_status, config, meeting_id, job, check_audio=source is not None
+        )
     except (OSError, ValueError, AudioAdmissionError) as exc:
         raise HTTPException(
             status_code=409, detail="마이크 처리 기록을 확인할 수 없습니다."
         ) from exc
-    if not isinstance(getattr(job, "audio_path", None), (str, Path)):
+    if source is None:
         state["split_playback_available"] = False
         return state
     try:
-        require_unexpired_audio(job)
-        source = _require_audio_in_config_base(config, Path(job.audio_path))
         # 재시도 가능 판정이 이미 확인한 녹음 표시는 다시 읽을 필요가 없다.
         state["split_playback_available"] = state["retry_available"] or await asyncio.to_thread(
             has_separate_mic_track, source
         )
     except (HTTPException, OSError, ValueError, TypeError, EmptyAudioError, AudioAdmissionError):
         state["split_playback_available"] = False
+        state["retry_available"] = state["recheck_available"] = False
     return state
+
+
+@router.post(
+    "/meetings/{meeting_id}/mic-transcription/recheck",
+    dependencies=[Depends(_meeting_mutation_lease)],
+)
+async def recheck_mic_transcription(request: Request, meeting_id: str) -> dict[str, Any]:
+    """기존 분리 녹음의 음성 근거만 재검사하고 현재 마이크 상태를 반환한다."""
+    from core.mic_transcription import recheck_legacy_mic_gaps
+    from core.pipeline import InvalidInputError
+
+    config = _get_config(request)
+    job = await asyncio.to_thread(_get_job_queue(request).queue.get_job_by_meeting_id, meeting_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="회의를 찾을 수 없습니다.")
+    require_unexpired_audio(job)
+    if job.status != "completed":
+        raise HTTPException(
+            status_code=409, detail="처리가 완료된 회의에서만 구간을 다시 확인할 수 있습니다."
+        )
+    audio_path = _require_audio_in_config_base(config, Path(job.audio_path))
+    try:
+        await recheck_legacy_mic_gaps(_get_pipeline_manager(request), audio_path, meeting_id)
+    except InvalidInputError as exc:
+        raise HTTPException(
+            status_code=_AUDIO_FAILURE_HTTP_STATUS[exc.failure_kind] if exc.failure_kind else 409,
+            detail="녹음 파일을 검증할 수 없어 기존 마이크 기록을 보존했습니다.",
+        ) from exc
+    except ImportError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="음성 검증 기능을 불러올 수 없어 기존 마이크 기록을 보존했습니다.",
+        ) from exc
+    except (OSError, ValueError, AudioAdmissionError, EmptyAudioError, RuntimeError) as exc:
+        logger.warning("마이크 구간 재검사 보류: %s (%s)", meeting_id, type(exc).__name__)
+        raise HTTPException(
+            status_code=409, detail="구간을 다시 확인할 수 없어 기존 마이크 기록을 보존했습니다."
+        ) from exc
+    return await _read_meeting_mic_status(config, meeting_id, job)
 
 
 @router.post(
