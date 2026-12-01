@@ -17,7 +17,7 @@ git pull --ff-only
 .venv/bin/python scripts/build_launcher_app.py --project-dir "$PWD" --python "$PWD/.venv/bin/python" --bundle-source --output-dir dist/mic-gap-update --version 2026.12.1
 ```
 
-녹음과 전사가 끝나면 기존 앱과 별도로 실행 중인 Recap 서버를 정상 종료하고, 새로 만든 `dist/mic-gap-update/Recap.app`으로 교체해 실행합니다. 기존 서버가 계속 실행 중이면 새 앱도 그 서버의 화면을 엽니다. 새 서버에서는 `/openapi.json`에 `/api/meetings/{meeting_id}/mic-transcription/recheck` 경로가 표시됩니다.
+녹음과 전사가 끝나면 기존 앱과 별도로 실행 중인 Recap 서버를 정상 종료하고, 새로 만든 `dist/mic-gap-update/Recap.app`으로 교체해 실행합니다. 기존 서버가 계속 실행 중이면 새 앱도 그 서버의 화면을 엽니다. 새 서버에서는 `/api/openapi.json`에 `/api/meetings/{meeting_id}/mic-transcription/recheck` 경로가 표시됩니다.
 
 ## 판정과 검증
 
