@@ -21,7 +21,8 @@ def _control(page: Page, action: str) -> None:
 
 def _open_mic_review(page: Page, count: int) -> None:
     page.locator(".viewer-more-actions summary").press("Enter")
-    page.get_by_role("button", name=f"마이크 전사 구간 확인 ({count}개)").press("Enter")
+    label = f"마이크 전사 구간 확인 ({count}개)" if count else "마이크 전사 구간 확인"
+    page.get_by_role("button", name=label, exact=True).press("Enter")
     expect(page.locator("#viewerMicTitle")).to_be_focused()
 
 
@@ -309,18 +310,22 @@ def test_manual_mic_recheck_has_no_false_warning_or_false_addition(
 
 
 @pytest.mark.parametrize("rechecked_status", ["partial", "complete"])
+@pytest.mark.parametrize(("saved_status", "version"), [("partial", 1), ("complete", 2)])
 def test_old_gap_review_rechecks_once_and_preserves_existing_text(
-    browser: Browser, rechecked_status: str
+    browser: Browser, rechecked_status: str, saved_status: str, version: int
 ) -> None:
-    with audio_recovery_server("partial") as fixture:
-        fixture.mic.update(gap_evidence_version=1, recheck_available=True)
+    with audio_recovery_server(saved_status) as fixture:
+        fixture.mic.update(gap_evidence_version=version, recheck_available=True)
         context = browser.new_context()
         page = context.new_page()
         held: list[Route] = []
         try:
             page.route("**/mic-transcription/recheck", lambda route: held.append(route))
             page.goto(f"{fixture.url}/app/viewer/{MEETING_ID}")
-            _open_mic_review(page, 2)
+            expect(page.locator("#viewerMicTranscription")).to_be_hidden()
+            _open_mic_review(page, 2 if saved_status == "partial" else 0)
+            if saved_status == "complete":
+                expect(page.locator("#viewerMicMessage")).to_contain_text("짧은 발화")
             recheck = page.locator("#viewerMicRecheck")
             with page.expect_request("**/mic-transcription/recheck"):
                 recheck.click()
@@ -330,19 +335,29 @@ def test_old_gap_review_rechecks_once_and_preserves_existing_text(
             assert len(held) == 1 and held[0].request.method == "POST"
             held.pop().fulfill(status=503, json={"detail": "합성 읽기 오류"})
             expect(page.locator("#viewerMicError")).to_contain_text("구간 확인 실패")
-            expect(page.locator("#viewerMicIntervals summary")).to_have_text("의심 구간 2개 듣기")
+            if saved_status == "partial":
+                expect(page.locator("#viewerMicIntervals summary")).to_have_text(
+                    "의심 구간 2개 듣기"
+                )
+            else:
+                expect(page.locator("#viewerMicIntervals")).to_be_hidden()
             with page.expect_request("**/mic-transcription/recheck"):
                 recheck.click()
             data = fixture.mic_state(rechecked_status)
             data.update(
                 recheck_available=False,
-                gap_evidence_version=2,
+                gap_evidence_version=3,
                 uncovered_intervals=[[20, 23]] if rechecked_status == "partial" else [],
             )
             fixture.mic = data
             held.pop().fulfill(json=data)
             expect(recheck).to_be_hidden()
             expect(page.locator("#viewerMicError")).to_be_hidden()
+            before = 2 if saved_status == "partial" else 0
+            after = 1 if rechecked_status == "partial" else 0
+            expect(page.locator("#viewerMicMessage")).to_contain_text(
+                f"재검사 전 후보 {before}개 · 재검사 후 {after}개"
+            )
             if rechecked_status == "partial":
                 expect(page.locator("#viewerMicIntervals summary")).to_have_text(
                     "의심 구간 1개 듣기"
@@ -353,6 +368,47 @@ def test_old_gap_review_rechecks_once_and_preserves_existing_text(
                     "확인할 마이크 구간이 없습니다"
                 )
                 expect(page.locator("#viewerMicIntervals")).to_be_hidden()
+            expect(page.locator(".utterance-text")).to_have_text(["원래 상대방 발화"])
+            assert fixture.retry_posts == 0
+        finally:
+            context.close()
+
+
+def test_short_mic_check_runs_only_on_request_and_keeps_existing_subtitles(
+    browser: Browser,
+) -> None:
+    """기본 공백 검사까지 끝난 녹취에서도 짧은 구간을 따로 요청할 수 있다."""
+    with audio_recovery_server("complete") as fixture:
+        fixture.mic.update(
+            gap_evidence_version=3, recheck_available=False, short_recheck_available=True
+        )
+        context = browser.new_context()
+        page = context.new_page()
+        held: list[Route] = []
+        try:
+            page.route("**/mic-transcription/recheck*", lambda route: held.append(route))
+            page.goto(f"{fixture.url}/app/viewer/{MEETING_ID}")
+            expect(page.locator("#viewerMicTranscription")).to_be_hidden()
+            _open_mic_review(page, 0)
+            expect(page.locator("#viewerMicRecheck")).to_be_hidden()
+            assert not held
+            short = page.get_by_role("button", name="짧은 발화를 로컬 음성 인식으로 대조")
+            with page.expect_request("**/mic-transcription/recheck?verify_short_speech=true"):
+                short.click()
+            expect(short).to_be_disabled()
+            assert len(held) == 1 and held[0].request.method == "POST"
+            fixture.mic = dict(
+                fixture.mic_state("partial"),
+                gap_evidence_version=3,
+                short_recheck_available=False,
+                uncovered_intervals=[[10.0, 11.5]],
+            )
+            held.pop().fulfill(json=fixture.mic)
+            expect(short).to_be_hidden()
+            expect(page.locator("#viewerMicMessage")).to_contain_text(
+                "재검사 전 후보 0개 · 재검사 후 1개"
+            )
+            expect(page.locator("#viewerMicIntervals summary")).to_have_text("의심 구간 1개 듣기")
             expect(page.locator(".utterance-text")).to_have_text(["원래 상대방 발화"])
             assert fixture.retry_posts == 0
         finally:
