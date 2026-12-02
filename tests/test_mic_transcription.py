@@ -21,7 +21,13 @@ from config import AppConfig, PathsConfig
 from core.audio_quality import AudioFailureKind
 from core.io_utils import atomic_write_json_pinned
 from core.job_queue import AsyncJobQueue, InvalidTransitionError, JobQueue, JobStatus
-from core.mic_transcription import mic_transcription_status, uncovered_mic_speech, write_mic_status
+from core.mic_transcription import (
+    mic_caption_edge_candidates,
+    mic_transcription_status,
+    uncovered_mic_speech,
+    verified_mic_caption_edges,
+    write_mic_status,
+)
 from core.model_manager import ModelLoadManager
 from core.orchestrator import JobProcessor
 from core.pipeline import PipelineError, PipelineManager, PipelineState
@@ -139,6 +145,63 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
         worker=worker,
     )
     queue.close()
+
+
+@pytest.mark.parametrize(
+    ("count", "fail", "checked"),
+    [(0, False, True), (1, False, True), (1, True, False), (9, False, False)],
+)
+async def test_secondary_mic_decode_preserves_both_tracks(
+    env: Any, monkeypatch: pytest.MonkeyPatch, count: int, fail: bool, checked: bool
+) -> None:
+    """추가 추론이 실패하거나 자동 검사 한도를 넘어도 두 트랙의 전사는 완료된다."""
+    candidates = [[10 + i, 11 + i] for i in range(count)]
+    monkeypatch.setattr(
+        "core.mic_transcription.mic_caption_edge_candidates", lambda *_: candidates
+    )
+    probe = (
+        AsyncMock(side_effect=RuntimeError("추가 검사 실패"))
+        if fail
+        else AsyncMock(return_value=candidates)
+    )
+    env.pipeline._verify_short_mic_gaps = probe
+    report = env.cp / "mic_transcription.json"
+    notify = AsyncMock()
+    result = await env.pipeline._transcribe_recording_tracks(
+        env.audio,
+        env.pipeline._validate_input(env.audio),
+        selected_model=env.config.stt.model_name,
+        should_cancel=None,
+        mic_status_path=report,
+        on_mic_status=notify,
+    )
+    assert len(result.segments) == 2
+    assert env.pipeline._transcribe_wav.await_count == 2
+    assert probe.await_count == (1 if count == 1 else 0)
+    state = json.loads(report.read_text())
+    assert state["short_speech_checked"] is checked
+    assert state.get("uncovered_intervals") == (candidates if count == 1 and not fail else [])
+    notify.assert_not_awaited()
+
+
+async def test_manual_short_mic_check_batches_all_candidates_on_device(
+    env: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    candidates = [[2.0 * i, 2.0 * i + 1.5] for i in range(10)]
+    track = PreparedRecordingTrack(env.audio, (), -20.0, (), ())
+    monkeypatch.setattr(
+        "core.mic_transcription.mic_caption_edge_candidates", lambda *_: candidates
+    )
+    monkeypatch.setattr(
+        "core.mic_transcription.verified_mic_caption_edges", lambda batch, *_: batch
+    )
+    found = await env.pipeline._verify_short_mic_gaps(
+        track, [], env.config.recording.split_track_processing, env.config.stt.model_name
+    )
+    assert found == candidates
+    calls = env.pipeline._transcribe_wav.await_args_list
+    assert [len(call.kwargs["prepared_track"].speech_intervals) for call in calls] == [8, 2]
+    assert all(call.kwargs["selected_provider"] == "local" for call in calls)
 
 
 async def request(env: Any, method: str, suffix: str) -> httpx.Response:
@@ -474,26 +537,28 @@ async def test_status_survives_process_reload_and_corrupt_or_symlink_state_is_bl
     assert target.read_text() == '{"status":"empty"}'
 
 
-@pytest.mark.parametrize("legacy", [False, True])
-async def test_completed_journal_replay_is_idempotent(env: Any, legacy: bool) -> None:
+@pytest.mark.parametrize("version", [1, 2, 3])
+async def test_completed_journal_replay_is_idempotent(env: Any, version: int) -> None:
     """게시·색인 완료 후 DB 완료 전 종료된 작업은 추론 없이 완료를 회복한다."""
     await env.pipeline.retry_mic(env.audio, env.mid, stt_model=env.config.stt.model_name)
     before = env.source.read_bytes()
-    if legacy:
-        journal_path = env.cp / "mic_retry.json"
-        journal = json.loads(journal_path.read_text())
-        journal["version"] = 1
+    journal_path = env.cp / "mic_retry.json"
+    journal = json.loads(journal_path.read_text())
+    journal["version"] = version
+    if version == 1:
         journal.pop("decode_intervals")
         journal.pop("review_speech_intervals")
         journal["speech_intervals"] = [[1, 4], [8, 10]]
-        atomic_write_json_pinned(journal_path, journal)
+    atomic_write_json_pinned(journal_path, journal)
+    status_path = env.cp / "mic_transcription.json"
+    write_mic_status(status_path, "retrying", True, version=version)
     await env.pipeline.retry_mic(env.audio, env.mid, stt_model=env.config.stt.model_name)
     assert env.source.read_bytes() == before
     env.pipeline._transcribe_wav.assert_awaited_once()
     env.reindex.assert_awaited_once()
-    report = json.loads((env.cp / "mic_transcription.json").read_text())
-    assert report["version"] == (1 if legacy else 2)
-    if legacy:
+    report = json.loads(status_path.read_text())
+    assert report["version"] == version
+    if version == 1:
         assert report["status"] == "partial" and report["uncovered_intervals"] == [[8.0, 10.0]]
 
 
@@ -558,7 +623,7 @@ async def test_one_of_four_missing_is_partial_before_remote_stt(
             )
         state = json.loads((env.cp / "mic_transcription.json").read_text())
         assert state["status"] == "partial" and state["uncovered_intervals"] == [[20.0, 23.0]]
-        assert state["version"] == 2 and not events
+        assert state["version"] == 3 and not events
         return TranscriptResult([TranscriptSegment("상대 발화", 20, 23)], "상대", "ko", str(path))
 
     async def notify(event: dict[str, Any]) -> None:
@@ -672,6 +737,92 @@ def test_quiet_phrase_can_span_a_pause_only_within_one_uncaptioned_decode_interv
     )
 
 
+@pytest.mark.parametrize(
+    ("speech", "expected"),
+    [
+        (((2.048, 5.056), (5.312, 6.0), (6.208, 8.7)), [4.5, 6.0]),
+        (((2.048, 4.5), (4.704, 5.28), (5.504, 8.7)), [4.704, 6.2]),
+    ],
+)
+def test_short_gap_requires_new_words_with_the_same_audio_and_caption_times(
+    env: Any, speech: Any, expected: list[float]
+) -> None:
+    settings = env.config.recording.split_track_processing
+    captions = [
+        {"start": 2.0, "end": 4.5, "text": "안녕하세요."},
+        {"start": 6.2, "end": 8.7, "text": "저는 한국어 음성입니다."},
+    ]
+    track = PreparedRecordingTrack(env.audio, (2, 9), -24, ((2.0, 9.0),), speech)
+    assert not uncovered_mic_speech(
+        speech, captions, settings, decode_intervals=track.speech_intervals
+    )
+    probes = mic_caption_edge_candidates(track, captions, settings)
+    assert probes == [expected]
+    recognized = [TranscriptSegment("제 이름은 유나입니다.", *expected, -0.3, 0.02)]
+    assert verified_mic_caption_edges(probes, captions, recognized) == probes
+    for side in (0, 1):
+        included = [dict(row) for row in captions]
+        included[side]["original_text"] = included[side]["text"] + " 제 이름은 유나입니다."
+        assert not verified_mic_caption_edges(probes, included, recognized)
+
+
+@pytest.mark.parametrize(
+    ("nearby", "probe"),
+    [
+        ("네, 알겠습니다.", "네, 알겠습니다."),
+        ("다음주에 진행하죠.", "아닙니다."),
+        ("오후 세 시에 진행합니다.", "오후 네 시에 진행합니다."),
+        ("안내는 김민지 담당자입니다.", "안내는 김민주 담당자입니다."),
+        ("자료 검토는 마쳤습니다.", "자료 검토는 안 마쳤습니다."),
+        ("어제 배포 일정을 확정했습니다.", "배포일정을 확정했습니다."),
+    ],
+)
+def test_edge_probe_abstains_on_repetitions_and_small_text_disagreements(
+    nearby: str, probe: str
+) -> None:
+    cues = [{"start": 0, "end": 2, "text": nearby}, {"start": 4, "end": 6, "text": "끝입니다."}]
+    assert not verified_mic_caption_edges([[2, 4]], cues, [TranscriptSegment(probe, 2.1, 3.7)])
+
+
+def test_edge_probe_ignores_unlocalized_or_uncertain_recognition() -> None:
+    cues = [{"start": 0, "end": 2, "text": "안녕하세요."}, {"start": 4, "end": 6, "text": "네."}]
+    words = "새로운 회의 일정을 잡겠습니다."
+    for segment in (
+        TranscriptSegment(words, 1.5, 3.5),
+        TranscriptSegment(words, 2.5, 4.5),
+        TranscriptSegment(words, 2, 4, avg_logprob=-1.2),
+        TranscriptSegment(words, 2, 4, no_speech_prob=0.7),
+        TranscriptSegment(words, 2, 4, avg_logprob=float("inf")),
+        TranscriptSegment(words, 2, 4, no_speech_prob=float("nan")),
+    ):
+        assert not verified_mic_caption_edges([[2, 4]], cues, [segment])
+
+
+def test_edge_probe_matches_raw_and_four_decimal_caption_times() -> None:
+    # 16kHz 샘플 경계와 Whisper 출력이 반올림되는 방향은 양 끝에서 다를 수 있다.
+    span = [2.0000625, 3.000125]
+    cues = [
+        {"start": 0, "end": span[0], "text": "안녕하세요."},
+        {"start": span[1], "end": 5, "text": "종료합니다."},
+    ]
+    for begin, end in (span, [round(t, 4) for t in span]):
+        heard = TranscriptSegment("발표 일정을 잡겠습니다.", begin, end)
+        assert verified_mic_caption_edges([span], cues, [heard]) == [span]
+
+
+def test_edge_probe_leaves_batching_to_the_caller_and_requires_voiced_time(env: Any) -> None:
+    settings = env.config.recording.split_track_processing
+    rows = [{"start": i * 2.5, "end": i * 2.5 + 1, "text": "앞 문장"} for i in range(11)]
+    speech = ((0, rows[-1]["end"]),)
+    track = PreparedRecordingTrack(env.audio, speech[0], -24, speech, speech)
+    assert mic_caption_edge_candidates(track, rows, settings) == [
+        [row["end"], following["start"]] for row, following in zip(rows, rows[1:], strict=False)
+    ]
+    # 전사 VAD의 여백이 길어도 원음에서 1초를 채우지 못한 조각은 재인식하지 않는다.
+    weak = PreparedRecordingTrack(env.audio, speech[0], -24, speech, ((1, 1.4), (2.1, 2.5)))
+    assert mic_caption_edge_candidates(weak, rows, settings) == []
+
+
 async def test_verified_repeated_mic_responses_survive_transcription(
     env: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -750,8 +901,8 @@ async def test_mic_retry_decodes_gaps_that_were_grouped_with_an_existing_edit(
     assert env.audio.read_bytes() == original_audio
     state = (await request(env, "GET", "mic-transcription")).json()
     journal = json.loads((env.cp / "mic_retry.json").read_text())
-    assert journal["version"] == 2 and journal["review_speech_intervals"] == [[1, 8], [15, 17]]
-    assert json.loads((env.cp / "mic_transcription.json").read_text())["version"] == 2
+    assert journal["version"] == 3 and journal["review_speech_intervals"] == [[1, 8], [15, 17]]
+    assert json.loads((env.cp / "mic_transcription.json").read_text())["version"] == 3
     if recognized:
         assert state["status"] == "complete" and state["added_utterances"] == 2
         env.reindex.assert_awaited_once()
@@ -999,7 +1150,7 @@ async def test_old_report_recheck_is_local_idempotent_and_survives_restart(
     )
     assert first.status_code == repeat.status_code == 200
     assert calls == ["channel-0.wav"], first.text
-    assert json.loads(path.read_text())["version"] == 2
+    assert json.loads(path.read_text())["version"] == 3
     assert [p.read_bytes() for p in (env.source, minutes, env.audio)] == original
     env.pipeline._transcribe_wav.assert_not_awaited()
     env.reindex.assert_not_awaited()

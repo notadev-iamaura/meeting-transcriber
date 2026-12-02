@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import platform
 import re
@@ -220,3 +221,127 @@ async def test_clock_drift_keeps_only_local_words_on_the_mic(
     start, end = intervals[0]
     assert 18 < start <= 23.75 <= end
     assert events == []
+
+
+def _bundled_voice_sample(filename: str, digest: str) -> np.ndarray:
+    """기준 발음과 버전이 같은 macOS 미리듣기 음원만 읽는다."""
+    directory = Path("/System/Library/AssetsV2/com_apple_MobileAsset_TTSAXResourceModelAssets")
+    for path in directory.glob(f"*/AssetData/Contents/{filename}"):
+        if hashlib.sha256(path.read_bytes()).hexdigest() == digest:
+            data = subprocess.check_output(
+                [
+                    "ffmpeg",
+                    "-v",
+                    "error",
+                    "-i",
+                    str(path),
+                    "-ar",
+                    "16000",
+                    "-ac",
+                    "1",
+                    "-f",
+                    "f32le",
+                    "-",
+                ]
+            )
+            return np.frombuffer(data, dtype="<f4")
+    pytest.skip(f"검증용 macOS 음성 미리듣기가 필요합니다: {filename}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("speaker_echo", [False, True], ids=["clean", "overlap-and-echo"])
+async def test_short_korean_phrase_between_captions(
+    tmp_path: Path, local_model: tuple[AppConfig, Path], speaker_echo: bool
+) -> None:
+    """동일한 짧은 음성이 누락됐을 때와 이미 인접 자막에 있을 때를 구분한다."""
+    from core.mic_transcription import mic_caption_edge_candidates, verified_mic_caption_edges
+    from core.recording_channels import extract_recording_tracks, prepare_recording_track
+
+    config, model = local_model
+    rate = 16000
+    voice = _bundled_voice_sample(
+        "com.apple.voice.compact.ko-KR.Yuna.caf",
+        "2b14139408584d4b8832c07c92c32ddbd3feab3cb5d45f8f4543c08b3b603775",
+    )
+    far = _bundled_voice_sample(
+        "com.apple.ttsbundle.gryphon_jinsoo_ko-KR_premium.caf",
+        "9b187fb0edd9546c60055f0ac72acdfd21a1c0a81d64733e8698783bf7bab7fd",
+    )
+    first = np.trim_zeros(voice[: round(0.90 * rate)], trim="b")
+    spoken = voice[round(1.15 * rate) : round(2.50 * rate)]
+    final = voice[round(2.77 * rate) : round(4.33 * rate)]
+    # '제 이름은 유나입니다'를 1.47초로 맞추고 문장 안의 짧은 쉼을 보존한다.
+    sped = subprocess.check_output(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "f32le",
+            "-ar",
+            "16000",
+            "-ac",
+            "1",
+            "-i",
+            "-",
+            "-af",
+            "atempo=1.05",
+            "-f",
+            "f32le",
+            "-",
+        ],
+        input=spoken.tobytes(),
+    )
+    middle = np.frombuffer(sped, dtype="<f4")
+    cut = round(0.48 * rate)
+    middle = np.concatenate((middle[:cut], np.zeros(round(0.18 * rate)), middle[cut:]))
+    near = np.zeros(36 * rate, dtype=np.float32)
+    remote = np.zeros_like(near)
+    first_at = 10 * rate
+    mid_at = first_at + len(first) + round(0.06 * rate)
+    final_at = mid_at + len(middle) + round(0.18 * rate)
+    for index, words in ((first_at, first), (mid_at, middle), (final_at, final)):
+        near[index : index + len(words)] = words
+    for second in (3.0, 6.2, 10.5, 13.8, 20.0):
+        index = round(second * rate)
+        remote[index : index + len(far)] = far * 0.65
+    if speaker_echo:
+        lag = round(0.082 * rate)
+        near[lag:] += 0.40 * remote[:-lag]
+    source = config.paths.resolved_audio_input_dir / "short-korean.wav"
+    _write_tracks(source, near, remote)
+
+    pipeline = PipelineManager(config, ModelLoadManager())
+    settings = config.recording.split_track_processing
+    tracks = extract_recording_tracks(
+        source, tmp_path, (0,), pipeline._validate_input(source), echo_settings=settings
+    )
+    track = prepare_recording_track(tracks[0], settings, config.audio_quality.min_mean_volume_db)
+    assert track is not None
+    rows = [
+        {
+            "start": first_at / rate,
+            "end": (first_at + len(first) - 350) / rate,
+            "text": "안녕하세요",
+        },
+        {
+            "start": (final_at + 400) / rate,
+            "end": (final_at + len(final)) / rate,
+            "text": "저는 한국어 음성입니다.",
+        },
+    ]
+    candidates = mic_caption_edge_candidates(track, rows, settings)
+    assert len(candidates) == 1
+    left, right = candidates[0]
+    assert left <= mid_at / rate < right <= rows[1]["start"]
+    clip = replace(track, speech_intervals=((left, right),), clip_timestamps=(left, right))
+    recognized = await pipeline._transcribe_wav(
+        track.path, selected_provider="local", selected_model=str(model), prepared_track=clip
+    )
+    phrase = "제 이름은 유나입니다."
+    assert re.sub(r"[\W_]", "", recognized.full_text) == "제이름은유나입니다"
+    assert verified_mic_caption_edges(candidates, rows, recognized.segments) == candidates
+    for index in (0, 1):
+        written = [dict(row) for row in rows]
+        written[index]["text"] += " " + phrase
+        assert not verified_mic_caption_edges(candidates, written, recognized.segments)

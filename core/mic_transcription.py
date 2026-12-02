@@ -6,10 +6,14 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import sys
+import unicodedata
 import uuid
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from dataclasses import replace
+from difflib import SequenceMatcher
+from math import isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -26,6 +30,8 @@ from core.search_revision import checkpoint_dir, meeting_date, read_source
 
 logger = logging.getLogger(__name__)
 MIC_RETRY_ACTION = "retry_mic"
+_GAP_EVIDENCE_VERSION = 3
+_SETTLED_GAP_STATUSES = {"complete", "partial", "no_speech", "empty"}
 _DECODE_PADDING_SECONDS = 0.45
 _ISSUES = {"empty", "low_volume", "partial", "retry_failed"}
 PARTIAL_MESSAGE = "마이크 음성 구간 중 전사문이 없는 부분이 있습니다. 음성을 확인하거나 마이크만 다시 시도해 주세요."
@@ -38,7 +44,7 @@ def write_mic_status(
     *,
     model: str = "",
     message: str = "",
-    version: int = 2,
+    version: int = _GAP_EVIDENCE_VERSION,
     **details: Any,
 ) -> None:
     """관측된 마이크 처리 결과를 원자적으로 저장한다."""
@@ -189,9 +195,155 @@ def uncovered_mic_speech(
     return missing
 
 
+def _mic_caption_edge_spans(
+    review_speech_intervals: Any, rows: Any, settings: Any, decode_intervals: Any
+) -> list[list[float]]:
+    """두 자막 사이의 실제 유성 근거로 짧은 재인식 대상을 고른다."""
+    rows = list(rows)
+    captions = _interval_union((row["start"], row["end"]) for row in rows)
+    strong = _interval_union(review_speech_intervals)
+    decoded = _interval_union(decode_intervals)
+    if len(captions) < 2 or not strong or not decoded:
+        return []
+    ordinary = uncovered_mic_speech(strong, rows, settings, decode_intervals=decoded)
+    ordinary_ends = [end for _, end in ordinary]
+    ends = [end for _, end in strong]
+    decode_ends = [end for _, end in decoded]
+    candidates: list[list[float]] = []
+    for (_, left), (right, _) in zip(captions, captions[1:], strict=False):
+        # 자막 내부는 다시 읽지 않는다. 길이는 실제 반복 청취할 짧은 구간으로 제한한다.
+        if not settings.missing_speech_min_seconds <= right - left <= 4.0:
+            continue
+        ordinary_index = bisect_right(ordinary_ends, left)
+        if ordinary_index < len(ordinary) and ordinary[ordinary_index][0] < right:
+            continue
+        # 원음으로 확인된 부분만 센다. 자막 허용치와 겹치는 소리가 없으면
+        # 기존 누락 판정이 이미 분석한 별개 발화이므로 재인식하지 않는다.
+        pieces = []
+        index = bisect_right(ends, left)
+        while index < len(strong) and strong[index][0] < right:
+            start, end = strong[index]
+            pieces.append((max(start, left), min(end, right)))
+            index += 1
+        if not pieces or (
+            pieces[0][0] >= left + settings.transcript_time_tolerance_seconds
+            and pieces[-1][1] <= right - settings.transcript_time_tolerance_seconds
+        ):
+            continue
+        first = bisect_right(decode_ends, left)
+        contexts = []
+        while first < len(decoded) and decoded[first][0] < right:
+            contexts.append(decoded[first])
+            first += 1
+        if contexts:
+            candidates.extend(
+                uncovered_mic_speech(pieces, [], settings, decode_intervals=contexts)
+            )
+    return candidates
+
+
+def mic_caption_edge_candidates(track: Any, rows: Any, settings: Any) -> list[list[float]]:
+    """두 자막 경계에 걸려 빠졌을 수 있는 음성을 로컬 재인식용으로만 반환한다."""
+    return _mic_caption_edge_spans(
+        track.review_speech_intervals, rows, settings, track.speech_intervals
+    )
+
+
+def _new_caption_words(text: str, captions: list[str]) -> bool:
+    """옆 자막에 이미 있는 표현, 일부만 다른 표현, 한 단어 응답은 보류한다."""
+    words = re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", text).casefold())
+    phrase = "".join(words)
+    if not 6 <= len(phrase) <= 128:
+        return False
+    nearby = [
+        "".join(ch for ch in unicodedata.normalize("NFKC", value).casefold() if ch.isalnum())
+        for value in captions
+    ]
+    if len({word for word in words if len(word) >= 2 and not any(word in s for s in nearby)}) < 2:
+        return False
+    for value in nearby:
+        # 한국어 조사, 숫자·이름 한 글자, 띄어쓰기 등 작은 차이를 신규 발화로 세지 않는다.
+        if not value or len(value) > 1024 or phrase in value:
+            return False
+        blocks = SequenceMatcher(None, phrase, value, autojunk=False).get_matching_blocks()
+        if sum(block.size for block in blocks) >= 0.65 * len(phrase):
+            return False
+    return True
+
+
+def verified_mic_caption_edges(candidates: Any, rows: Any, segments: Any) -> list[list[float]]:
+    """지정한 구간 안에서 신뢰도 있는 별개 문구를 인식한 경우만 확정한다."""
+    rows = list(rows)
+    before = sorted(rows, key=lambda row: row["end"])
+    after = sorted(rows, key=lambda row: row["start"])
+    ends = [row["end"] for row in before]
+    starts = [row["start"] for row in after]
+    segments = sorted(segments, key=lambda seg: seg.start)
+    confirmed: list[list[float]] = []
+    for left, right in candidates:
+        a = bisect_right(ends, left) - 1
+        b = bisect_left(starts, right)
+        if a < 0 or b >= len(after):
+            continue
+        cues = (before[a], after[b])
+        if not all(str(row.get("text") or "").strip() for row in cues):
+            continue
+        nearby = [str(row[k]) for row in cues for k in ("text", "original_text") if row.get(k)]
+        matches = [seg for seg in segments if seg.start < right and seg.end > left]
+        if not matches or any(
+            round(seg.start, 4) < round(left, 4)
+            or round(seg.end, 4) > round(right, 4)
+            or seg.end <= seg.start
+            or not isfinite(seg.avg_logprob)
+            or not (seg.avg_logprob >= -0.7 and 0 <= seg.no_speech_prob <= 0.35)
+            for seg in matches
+        ):
+            continue
+        if _new_caption_words(" ".join(seg.text for seg in matches), nearby):
+            confirmed.append([left, right])
+    return confirmed
+
+
 def _mic_rows(source: dict[str, Any]) -> list[dict[str, Any]]:
     """마이크로 인식된 기존 발화만 골라낸다."""
     return [row for row in source.get("utterances", []) if row.get("speaker") == SELF_SPEAKER]
+
+
+def _review_full_retry_segments(
+    candidates: list[list[float]], own: list[dict[str, Any]], segments: list[Any]
+) -> list[Any]:
+    """전체 재시도가 짧은 후보에 배치한 결과만 양쪽 원문·편집 자막과 다시 대조한다."""
+    confirmed = {tuple(span) for span in verified_mic_caption_edges(candidates, own, segments)}
+    ends = [right for _, right in candidates]
+    accepted = []
+    for segment in segments:
+        i = bisect_right(ends, segment.start)
+        if (
+            i == len(candidates)
+            or candidates[i][0] >= segment.end
+            or tuple(candidates[i]) in confirmed
+        ):
+            accepted.append(segment)
+    return accepted
+
+
+def _clip_mic_gap_segments(
+    segments: list[Any], clips: list[list[float]], review_gaps: list[list[float]]
+) -> list[Any]:
+    """지정한 공백 안의 인식만 채택하고 Whisper의 4자리 반올림을 실제 경계에 맞춘다."""
+    ends = [round(right, 4) for _, right in clips]
+    accepted = []
+    for segment in segments:
+        index = bisect_left(ends, segment.end)
+        if index == len(clips):
+            continue
+        left, right = clips[index]
+        if not round(left, 4) <= segment.start < segment.end <= round(right, 4):
+            continue
+        start, end = max(segment.start, left), min(segment.end, right)
+        if start < end and any(start < stop and end > begin for begin, stop in review_gaps):
+            accepted.append(replace(segment, start=start, end=end))
+    return accepted
 
 
 def _new_mic_rows(
@@ -305,6 +457,23 @@ def _legacy_gap_candidates(intervals: Any, source: dict[str, Any]) -> list[list[
     return remaining
 
 
+def _can_upgrade_gap_report(version: Any, status: str) -> bool:
+    """구형 누락 후보와 v2에서 누락을 놓쳤을 수 있는 완료 기록을 식별한다."""
+    return type(version) is int and (
+        (version == 1 and status == "partial")
+        or (version == 2 and status in {"partial", "complete"})
+    )
+
+
+def _needs_short_gap_check(saved: dict[str, Any], status: str) -> bool:
+    version = saved.get("version", 1)
+    return _can_upgrade_gap_report(version, status) or (
+        version == _GAP_EVIDENCE_VERSION
+        and status in {"partial", "complete"}
+        and saved.get("short_speech_checked") is not True
+    )
+
+
 def mic_transcription_status(
     config: Any, meeting_id: str, job: Any, *, check_audio: bool = True
 ) -> dict[str, Any]:
@@ -407,10 +576,21 @@ def mic_transcription_status(
         except (OSError, ValueError, TypeError, AttributeError, AudioAdmissionError):
             available = False
     intervals = saved.get("uncovered_intervals", [])
-    evidence_version = None
+    version = saved.get("version", 1)
+    can_upgrade = _can_upgrade_gap_report(version, status)
+    can_check_short = (
+        _needs_short_gap_check(saved, status)
+        and available
+        and job_status == "completed"
+        and config.recording.split_track_processing.speech_verification
+        and isinstance(source.get("utterances"), list)
+        and (not source.get("mic_retry_bootstrap") or bool(source["utterances"]))
+    )
+    evidence_version = (
+        version if type(version) is int and status in {"complete", "partial"} else None
+    )
     legacy_message = ""
     if status == "partial":
-        evidence_version = 2 if saved.get("version") == 2 else 1
         if evidence_version == 1:
             intervals = _legacy_gap_candidates(intervals, source)
             if intervals:
@@ -428,14 +608,8 @@ def mic_transcription_status(
         "separate_mic_transcribed": separate_mic_transcribed,
         "speech_detected": detected,
         "retry_available": available,
-        "recheck_available": (
-            available
-            and job_status == "completed"
-            and evidence_version == 1
-            and config.recording.split_track_processing.speech_verification
-            and isinstance(source.get("utterances"), list)
-            and (not source.get("mic_retry_bootstrap") or bool(source["utterances"]))
-        ),
+        "recheck_available": can_check_short and can_upgrade,
+        "short_recheck_available": can_check_short,
         "message": legacy_message
         or (saved.get("message") if status == saved.get("status") else "")
         or messages.get(status, ""),
@@ -446,7 +620,9 @@ def mic_transcription_status(
     }
 
 
-async def recheck_legacy_mic_gaps(pipeline: Any, audio_path: Path, meeting_id: str) -> None:
+async def recheck_legacy_mic_gaps(
+    pipeline: Any, audio_path: Path, meeting_id: str, *, verify_short_speech: bool = False
+) -> None:
     """회의 잠금 안에서 구형 후보를 원음으로 재평가하고 마이크 보고서만 갱신한다."""
     from core.nightly_window import finish_started_write
 
@@ -454,14 +630,16 @@ async def recheck_legacy_mic_gaps(pipeline: Any, audio_path: Path, meeting_id: s
     cp = checkpoint_dir(config, meeting_id)
     path = cp / "mic_transcription.json"
     saved = await asyncio.to_thread(_read_json, path)
-    if saved.get("version") == 2 and saved.get("status") in {
-        "partial",
-        "complete",
-        "no_speech",
-        "empty",
-    }:
+    version = saved.get("version", 1)
+    status = saved.get("status")
+    if not isinstance(status, str) or type(version) is not int:
+        raise ValueError("마이크 보고서의 상태나 버전을 확인할 수 없습니다.")
+    check_short = verify_short_speech and _needs_short_gap_check(saved, status)
+    if version == _GAP_EVIDENCE_VERSION and status in _SETTLED_GAP_STATUSES and not check_short:
         return
-    if saved.get("status") != "partial" or saved.get("version", 1) != 1:
+    if version == 2 and status in {"no_speech", "empty"}:
+        return
+    if not check_short and not _can_upgrade_gap_report(version, status):
         raise ValueError("다시 확인할 이전 마이크 구간 기록이 없습니다.")
     settings = config.recording.split_track_processing
     if not settings.speech_verification:
@@ -469,66 +647,85 @@ async def recheck_legacy_mic_gaps(pipeline: Any, audio_path: Path, meeting_id: s
     identity = await asyncio.to_thread(pipeline._validate_input, audio_path)
     await pipeline._validate_audio_duration(audio_path, identity)
 
-    def analyze_and_save() -> None:
-        _, source = read_source(config, meeting_id)
-        rows = source.get("utterances")
-        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
-            raise ValueError("기존 전사문을 읽을 수 없습니다.")
-        own = [row for row in _mic_rows(source) if str(row.get("text") or "").strip()]
-        if any(not _valid_review_span((row.get("start"), row.get("end"))) for row in own):
-            raise ValueError("기존 마이크 발화의 시간 범위를 확인할 수 없습니다.")
-        minimum = (
-            config.audio_quality.min_mean_volume_db
-            if config.audio_quality.enabled
-            else settings.speech_floor_dbfs
+    _, source = await asyncio.to_thread(read_source, config, meeting_id)
+    rows = source.get("utterances")
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise ValueError("기존 전사문을 읽을 수 없습니다.")
+    own = [row for row in _mic_rows(source) if str(row.get("text") or "").strip()]
+    if any(not _valid_review_span((row.get("start"), row.get("end"))) for row in own):
+        raise ValueError("기존 마이크 발화의 시간 범위를 확인할 수 없습니다.")
+    minimum = (
+        config.audio_quality.min_mean_volume_db
+        if config.audio_quality.enabled
+        else settings.speech_floor_dbfs
+    )
+    with TemporaryDirectory(prefix=".recap-mic-retry-", dir=cp) as folder:
+        tracks = await finish_started_write(
+            asyncio.to_thread(
+                extract_recording_tracks,
+                audio_path,
+                Path(folder),
+                (MIC_CHANNEL,),
+                identity,
+                echo_settings=settings,
+            )
         )
-        with TemporaryDirectory(prefix=".recap-mic-retry-", dir=cp) as folder:
-            tracks = extract_recording_tracks(
-                audio_path, Path(folder), (MIC_CHANNEL,), identity, echo_settings=settings
+        track = (
+            await finish_started_write(
+                asyncio.to_thread(prepare_recording_track, tracks[MIC_CHANNEL], settings, minimum)
             )
-            track = (
-                prepare_recording_track(tracks[MIC_CHANNEL], settings, minimum)
-                if MIC_CHANNEL in tracks
-                else None
+            if MIC_CHANNEL in tracks
+            else None
+        )
+        verified = (
+            await pipeline._verify_short_mic_gaps(
+                track, own, settings, saved.get("model") or config.stt.model_name
             )
-        missing = (
-            uncovered_mic_speech(
-                track.review_speech_intervals,
-                own,
-                settings,
-                decode_intervals=track.speech_intervals,
-            )
-            if track
+            if check_short and track and own
             else []
         )
-        if track is None:
-            status, message = "no_speech", "현재 기준으로 마이크에서 확인할 음성 구간이 없습니다."
-        elif not own:
-            if not missing:
-                raise ValueError("기존 후보를 다시 판정할 음성 근거가 부족합니다.")
-            status, message = (
-                "empty",
-                "마이크에서 음성을 확인했지만 기존 전사문에 내 발화가 없습니다.",
-            )
-        elif missing:
-            status, message = "partial", PARTIAL_MESSAGE
-        else:
-            status, message = "complete", "현재 기준으로 마이크에서 확인할 전사 공백이 없습니다."
-        pipeline._assert_input_identity(audio_path, identity)
-        atomic_write_json_pinned(
-            path,
-            dict(
-                saved,
-                version=2,
-                status=status,
-                speech_detected=bool(track),
-                message=message,
-                uncovered_intervals=missing,
-            ),
-            backup=False,
+    missing = (
+        uncovered_mic_speech(
+            track.review_speech_intervals,
+            own,
+            settings,
+            decode_intervals=track.speech_intervals,
         )
+        if track
+        else []
+    )
+    if verified:
+        verified = [list(span) for span in _interval_union(verified)]
+        missing = [list(span) for span in _interval_union([*missing, *verified])]
+    if track is None:
+        status, message = "no_speech", "현재 기준으로 마이크에서 확인할 음성 구간이 없습니다."
+    elif not own:
+        if not missing:
+            raise ValueError("기존 후보를 다시 판정할 음성 근거가 부족합니다.")
+        status, message = (
+            "empty",
+            "마이크에서 음성을 확인했지만 기존 전사문에 내 발화가 없습니다.",
+        )
+    elif missing:
+        status, message = "partial", PARTIAL_MESSAGE
+    else:
+        status, message = "complete", "현재 기준으로 마이크에서 확인할 전사 공백이 없습니다."
+    updated = dict(
+        saved,
+        version=_GAP_EVIDENCE_VERSION,
+        status=status,
+        speech_detected=bool(track),
+        message=message,
+        uncovered_intervals=missing,
+        short_speech_checked=check_short,
+        verified_caption_edges=verified,
+    )
 
-    await finish_started_write(asyncio.to_thread(analyze_and_save))
+    def publish() -> None:
+        pipeline._assert_input_identity(audio_path, identity)
+        atomic_write_json_pinned(path, updated, backup=False)
+
+    await finish_started_write(asyncio.to_thread(publish))
 
 
 async def retry_mic_track(
@@ -552,12 +749,32 @@ async def retry_mic_track(
 
     def finish(journal: dict[str, Any], source: dict[str, Any]) -> None:
         """추가 수와 남아 있는 음성 공백을 저장해 성공과 누락을 별도로 알린다."""
+        own = _mic_rows(source)
         missing = uncovered_mic_speech(
             journal.get("review_speech_intervals", journal.get("speech_intervals", [])),
-            _mic_rows(source),
+            own,
             settings,
             decode_intervals=journal.get("decode_intervals"),
         )
+        checked = (
+            journal.get("version") == _GAP_EVIDENCE_VERSION
+            and journal.get("short_speech_checked") is True
+        )
+        verified = []
+        if checked:
+            # 복구 자막이 들어간 구간은 후보에서 제외하고, 새 자막 사이에 생긴 후보는
+            # 아직 단문 인식으로 확인하지 않았으므로 다음 명시적 검사를 열어 둔다.
+            current = {
+                tuple(span)
+                for span in _mic_caption_edge_spans(
+                    journal["review_speech_intervals"], own, settings, journal["decode_intervals"]
+                )
+            }
+            verified = [
+                span for span in journal["verified_caption_edges"] if tuple(span) in current
+            ]
+            checked = current.issubset(tuple(span) for span in journal["short_review_candidates"])
+            missing = [list(span) for span in _interval_union([*missing, *verified])]
         count = len(journal.get("mic_rows", []))
         message = PARTIAL_MESSAGE if missing else "마이크 트랙 전사를 완료했습니다."
         if not count:
@@ -572,8 +789,10 @@ async def retry_mic_track(
             message=message,
             added_utterances=count,
             no_new_speech=count == 0,
-            version=2 if "review_speech_intervals" in journal else 1,
+            version=journal.get("version", 2) if "review_speech_intervals" in journal else 1,
             uncovered_intervals=missing,
+            short_speech_checked=checked,
+            verified_caption_edges=verified,
         )
 
     def check_cancel() -> None:
@@ -592,7 +811,6 @@ async def retry_mic_track(
             previous = _read_json(status_path)
         except FileNotFoundError:
             previous = {}
-        write_mic_status(status_path, "retrying", True, model=model)
         source_path, source = await asyncio.to_thread(
             _source_or_empty, config, meeting_id, audio_path
         )
@@ -606,9 +824,15 @@ async def retry_mic_track(
                     "attempt"
                 ):
                     raise ValueError("마이크 재시도 결과와 현재 원문이 일치하지 않습니다.")
-                finish(journal, source)
+                # 명시적으로 재검사한 최신 결과를 이전 완료 저널의 음성 근거로 되돌리지 않는다.
+                if (
+                    previous.get("version") != _GAP_EVIDENCE_VERSION
+                    or previous.get("status") not in _SETTLED_GAP_STATUSES
+                ):
+                    finish(journal, source)
                 return
             journal = {}
+        write_mic_status(status_path, "retrying", True, model=model)
         if journal:
             # 실패 뒤 명시 재요청으로 색인을 재개한 작업도 완료 직후 종료되면
             # 같은 요청으로 인식해야 불필요한 두 번째 STT를 실행하지 않는다.
@@ -621,13 +845,17 @@ async def retry_mic_track(
             mic_rows = _new_mic_rows(
                 source, journal["mic_rows"], settings.transcript_time_tolerance_seconds
             )
+            replacement = _with_mic_rows(config, meeting_id, source, mic_rows, attempt)
+            if _mic_rows(replacement) != _mic_rows(journal["replacement"]):
+                # 복구 대기 중 직접 편집한 자막에는 이전 단문 대조 결과를 적용하지 않는다.
+                journal["short_speech_checked"] = False
             journal.update(
                 attempt=attempt,
                 source_path=str(source_path),
                 source_sha256=hashlib.sha256(current.encode()).hexdigest()
                 if current is not None
                 else None,
-                replacement=_with_mic_rows(config, meeting_id, source, mic_rows, attempt),
+                replacement=replacement,
                 mic_rows=mic_rows,
                 no_change=not mic_rows,
             )
@@ -668,12 +896,26 @@ async def retry_mic_track(
                         "마이크 트랙에서 전사할 음성 구간을 찾지 못했습니다."
                     )
                 own = _mic_rows(source)
+                checked = bool(settings.speech_verification)
+                short_candidates = (
+                    mic_caption_edge_candidates(track, own, settings) if checked else []
+                )
+                verified = (
+                    await pipeline._verify_short_mic_gaps(track, own, settings, model)
+                    if short_candidates
+                    else []
+                )
+                check_cancel()
                 review_gaps = uncovered_mic_speech(
                     track.review_speech_intervals,
                     own,
                     settings,
                     decode_intervals=track.speech_intervals,
                 )
+                if verified:
+                    review_gaps = [
+                        list(span) for span in _interval_union([*review_gaps, *verified])
+                    ]
                 missing = (
                     uncovered_mic_speech(
                         track.review_speech_intervals,
@@ -685,6 +927,8 @@ async def retry_mic_track(
                     if own and review_gaps
                     else []
                 )
+                if verified:
+                    missing = [list(span) for span in _interval_union([*missing, *verified])]
                 # 기존 발화와 다시 한 문장으로 합쳐지면 새 부분까지 저장할 수 없다.
                 # 현재 원음·원문에서 다시 확인한 공백을 독립 구간으로 전사한다.
                 decode_track = (
@@ -710,8 +954,12 @@ async def retry_mic_track(
                     segments = []
                 if not segments and not missing:
                     raise EmptyTranscriptError("마이크 재전사 결과가 비어 있습니다.")
+                if short_candidates and not missing:
+                    segments = _review_full_retry_segments(short_candidates, own, segments)
             check_cancel()
             pipeline._assert_input_identity(audio_path, identity)
+            if missing:
+                segments = _clip_mic_gap_segments(segments, missing, review_gaps)
             mic_rows = [
                 {
                     "text": segment.text,
@@ -722,23 +970,13 @@ async def retry_mic_track(
                     "was_corrected": False,
                 }
                 for segment in segments
-                if not missing
-                or (
-                    any(
-                        round(left, 4) <= segment.start < segment.end <= round(right, 4)
-                        for left, right in missing
-                    )
-                    and any(
-                        segment.start < right and segment.end > left for left, right in review_gaps
-                    )
-                )
             ]
             tolerance = 0.0 if missing else settings.transcript_time_tolerance_seconds
             mic_rows = _new_mic_rows(source, mic_rows, tolerance)
             attempt = uuid.uuid4().hex
             replacement = _with_mic_rows(config, meeting_id, source, mic_rows, attempt)
             journal = {
-                "version": 2,
+                "version": _GAP_EVIDENCE_VERSION,
                 "attempt": attempt,
                 "phase": "prepared",
                 "source_path": str(source_path),
@@ -749,6 +987,9 @@ async def retry_mic_track(
                 "request_id": previous.get("request_id", ""),
                 "review_speech_intervals": track.review_speech_intervals,
                 "decode_intervals": track.speech_intervals,
+                "short_speech_checked": checked,
+                "short_review_candidates": short_candidates,
+                "verified_caption_edges": verified,
                 "mic_rows": mic_rows,
                 "no_change": not mic_rows,
             }

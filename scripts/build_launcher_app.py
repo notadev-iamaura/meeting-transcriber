@@ -127,6 +127,7 @@ def build_launcher_app(
     port: int = 8765,
     force: bool = False,
     bundle_source: bool = False,
+    preserve_config: Path | None = None,
 ) -> LauncherAppBuildResult:
     """Unsigned local `.app` 번들을 생성한다.
 
@@ -141,6 +142,7 @@ def build_launcher_app(
         port: 로컬 서버 port.
         force: 기존 app bundle을 교체할지 여부.
         bundle_source: 런타임 소스 스냅샷을 `.app` 안에 포함할지 여부.
+        preserve_config: 로컬 설치 업데이트 시 보존할 기존 번들 설정.
 
     Returns:
         생성된 app bundle 경로 정보.
@@ -153,6 +155,8 @@ def build_launcher_app(
         raise ValueError(
             "app_name must be a non-empty bundle display name without slashes or .app"
         )
+    if preserve_config is not None and not bundle_source:
+        raise ValueError("기존 설정을 보존하려면 소스 번들이 필요합니다.")
 
     spec = build_launcher_spec(
         project_dir=project_dir,
@@ -192,6 +196,18 @@ def build_launcher_app(
             port=port,
             bundle_source=bundle_source,
         )
+        if preserve_config is not None:
+            from scripts.validate_launcher_app import validate_launcher_app
+
+            target_config = staging_app_path / BUNDLED_PROJECT_RELATIVE_PATH / "config.yaml"
+            target_config.chmod(0o600)
+            shutil.copyfile(preserve_config, target_config)
+            report = validate_launcher_app(staging_app_path)
+            if not report.local_ready:
+                failed = ", ".join(
+                    check.id for check in report.checks if not check.ok and check.id != "codesign"
+                )
+                raise ValueError(f"기존 설정을 포함한 업데이트 앱의 검증 실패: {failed}")
         _install_staged_app(staging_app_path=staging_app_path, app_path=app_path)
 
     return result

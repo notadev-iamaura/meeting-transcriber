@@ -18,6 +18,7 @@ import asyncio
 import errno
 import json
 import logging
+import math
 import os
 import shutil
 import stat
@@ -70,6 +71,11 @@ from steps.transcriber import (
 )
 
 logger = logging.getLogger(__name__)
+
+# 짧은 구간만 한 번에 대조한다. 자동 진단은 최대 한 묶음을 사용한다.
+_MIC_REVIEW_BATCH_SIZE = 8
+_MIC_REVIEW_SETUP_SECONDS = 30
+_MIC_REVIEW_TIMEOUT_CAP_SECONDS = 120
 
 
 # === 동적 타임아웃 계산 ===
@@ -1737,17 +1743,15 @@ class PipelineManager:
             has_separate_mic_track, wav_path
         ):
             self._assert_input_identity(wav_path, wav_identity)
-            result = await self._transcribe_recording_tracks(
+            return await self._transcribe_recording_tracks(
                 wav_path,
                 wav_identity,
                 selected_model=selected_model,
                 should_cancel=should_cancel,
+                checkpoint_path=checkpoint_path,
                 mic_status_path=checkpoint_path.with_name("mic_transcription.json"),
                 on_mic_status=on_mic_status,
             )
-            if self._checkpoint_enabled:
-                self._save_result_checkpoint(result, checkpoint_path)
-            return result
 
         return await self._transcribe_wav(
             wav_path,
@@ -1765,11 +1769,17 @@ class PipelineManager:
         *,
         selected_model: str,
         should_cancel: Callable[[], bool] | None,
+        checkpoint_path: Path | None = None,
         mic_status_path: Path | None = None,
         on_mic_status: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> Any:
         """마이크·시스템을 순서대로 전사하고 입력 출처를 보존한다."""
-        from core.mic_transcription import PARTIAL_MESSAGE, uncovered_mic_speech, write_mic_status
+        from core.mic_transcription import (
+            PARTIAL_MESSAGE,
+            mic_caption_edge_candidates,
+            uncovered_mic_speech,
+            write_mic_status,
+        )
         from steps.transcriber import (
             EmptyTranscriptError,
             LowVolumeAudioError,
@@ -1804,6 +1814,9 @@ class PipelineManager:
                     logger.warning("마이크 전사 경고 전송 실패", exc_info=True)
 
         segments: list[TranscriptSegment] = []
+        short_candidates: list[list[float]] = []
+        mic_rows: list[dict[str, Any]] = []
+        missing: list[list[float]] = []
         language = self._config.stt.language
         settings = self._config.recording.split_track_processing
         quality = self._config.audio_quality
@@ -1856,24 +1869,28 @@ class PipelineManager:
                         continue
                     if channel == MIC_CHANNEL:
                         if result.segments:
+                            mic_rows = [
+                                {"start": s.start, "end": s.end, "text": s.text}
+                                for s in result.segments
+                            ]
                             missing = uncovered_mic_speech(
                                 track.review_speech_intervals,
-                                [
-                                    {"start": segment.start, "end": segment.end}
-                                    for segment in result.segments
-                                ],
+                                mic_rows,
                                 settings,
                                 decode_intervals=track.speech_intervals,
                             )
-                            if missing:
-                                record_mic(
-                                    "partial",
-                                    True,
-                                    message=PARTIAL_MESSAGE,
-                                    uncovered_intervals=missing,
+                            if mic_status_path is not None and settings.speech_verification:
+                                short_candidates = mic_caption_edge_candidates(
+                                    track, mic_rows, settings
                                 )
-                            else:
-                                record_mic("complete", True)
+                            record_mic(
+                                "partial" if missing else "complete",
+                                True,
+                                message=PARTIAL_MESSAGE if missing else "",
+                                uncovered_intervals=missing,
+                                short_speech_checked=settings.speech_verification
+                                and not short_candidates,
+                            )
                         else:
                             await warn_mic("empty")
                     language = result.language
@@ -1881,19 +1898,100 @@ class PipelineManager:
                     segments.extend(
                         replace(segment, speaker=speaker) for segment in result.segments
                     )
+                if not segments:
+                    raise EmptyTranscriptError(
+                        "마이크와 시스템 오디오에서 전사할 발화를 찾지 못했습니다."
+                    )
+                segments.sort(key=lambda segment: (segment.start, segment.end))
+                transcript = TranscriptResult(
+                    segments=segments,
+                    full_text=" ".join(segment.text for segment in segments).strip(),
+                    language=language,
+                    audio_path=str(wav_path),
+                    provider="local",
+                    model=selected_model,
+                    separate_mic_track=True,
+                )
+                if checkpoint_path is not None and self._checkpoint_enabled:
+                    self._assert_input_identity(wav_path, wav_identity)
+                    self._save_result_checkpoint(transcript, checkpoint_path)
+                # 두 채널의 본 전사를 마친 뒤에만 추가 추론한다. 후보가 많은 회의는
+                # 사용자가 상세 화면에서 검사를 요청할 수 있다.
+                if 0 < len(short_candidates) <= _MIC_REVIEW_BATCH_SIZE:
+                    if should_cancel is not None and should_cancel():
+                        raise asyncio.CancelledError("사용자가 전사를 취소했습니다.")
+                    try:
+                        confirmed = await self._verify_short_mic_gaps(
+                            prepared[MIC_CHANNEL],
+                            mic_rows,
+                            settings,
+                            selected_model,
+                            candidates=short_candidates,
+                        )
+                        all_missing = sorted(missing + confirmed)
+                        record_mic(
+                            "partial" if all_missing else "complete",
+                            True,
+                            message=PARTIAL_MESSAGE if all_missing else "",
+                            uncovered_intervals=all_missing,
+                            short_speech_checked=True,
+                            verified_caption_edges=confirmed,
+                        )
+                    except Exception as exc:
+                        # 보조 추론 실패 후에도 완료된 전사문과 원래 누락 판정을 유지한다.
+                        logger.warning("짧은 마이크 발화 대조 보류 (%s)", type(exc).__name__)
 
-        if not segments:
-            raise EmptyTranscriptError("마이크와 시스템 오디오에서 전사할 발화를 찾지 못했습니다.")
-        segments.sort(key=lambda segment: (segment.start, segment.end))
-        return TranscriptResult(
-            segments=segments,
-            full_text=" ".join(segment.text for segment in segments).strip(),
-            language=language,
-            audio_path=str(wav_path),
-            provider="local",
-            model=selected_model,
-            separate_mic_track=True,
-        )
+        return transcript
+
+    async def _verify_short_mic_gaps(
+        self,
+        track: PreparedRecordingTrack,
+        rows: list[dict[str, Any]],
+        settings: Any,
+        model: str,
+        *,
+        candidates: list[list[float]] | None = None,
+    ) -> list[list[float]]:
+        """짧은 음성만 로컬에서 다시 듣고 양옆 자막과 대조한다."""
+        from core.mic_transcription import mic_caption_edge_candidates, verified_mic_caption_edges
+        from steps.transcriber import EmptyTranscriptError
+
+        if candidates is None:
+            candidates = mic_caption_edge_candidates(track, rows, settings)
+        if not candidates:
+            return []
+        confirmed: list[list[float]] = []
+        async with self._model_manager.residency_scope(
+            "whisper", reuse_key=model, inherit_active=True
+        ):
+            for offset in range(0, len(candidates), _MIC_REVIEW_BATCH_SIZE):
+                batch = candidates[offset : offset + _MIC_REVIEW_BATCH_SIZE]
+                spans = tuple((left, right) for left, right in batch)
+                clipped = replace(
+                    track,
+                    speech_intervals=spans,
+                    clip_timestamps=tuple(t for span in spans for t in span),
+                )
+                # 매 후보의 구간만 읽는다. 회의 전체 길이로 보조 추론을 기다리지 않는다.
+                seconds = sum(right - left for left, right in spans)
+                batch_timeout = min(
+                    self._config.stt.transcribe_timeout_seconds,
+                    _MIC_REVIEW_TIMEOUT_CAP_SECONDS,
+                    _MIC_REVIEW_SETUP_SECONDS
+                    + math.ceil(seconds * self._config.pipeline.dynamic_timeout_multiplier),
+                )
+                try:
+                    result = await self._transcribe_wav(
+                        track.path,
+                        selected_provider="local",
+                        selected_model=model,
+                        prepared_track=clipped,
+                        timeout_override=batch_timeout,
+                    )
+                except EmptyTranscriptError:
+                    continue
+                confirmed.extend(verified_mic_caption_edges(batch, rows, result.segments))
+        return confirmed
 
     async def _transcribe_wav(
         self,
@@ -1906,6 +2004,7 @@ class PipelineManager:
         should_cancel: Callable[[], bool] | None = None,
         prepared_track: PreparedRecordingTrack | None = None,
         remote_recording_track: bool = False,
+        timeout_override: int | None = None,
     ) -> Any:
         """WAV 하나를 전사하고 일반 작업에만 기존 체크포인트를 작성한다."""
         from steps.transcriber import Transcriber
@@ -1971,8 +2070,11 @@ class PipelineManager:
         # 로컬 STT의 전체 단계 타임아웃만 오디오 길이에 비례해 계산한다.
         # OpenAI 어댑터는 각 업로드 청크 요청마다 stt.openai_timeout_seconds를
         # 적용하므로 전체 오디오 길이 기반 값을 전달하면 안 된다.
-        timeout_override: int | None = None
-        if selected_provider == "local" and self._config.pipeline.dynamic_timeout_enabled:
+        if (
+            timeout_override is None
+            and selected_provider == "local"
+            and self._config.pipeline.dynamic_timeout_enabled
+        ):
             try:
                 duration = measure_audio_duration(wav_path)
                 timeout_override = compute_dynamic_timeout(

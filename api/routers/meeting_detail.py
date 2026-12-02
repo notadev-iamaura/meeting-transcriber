@@ -3021,7 +3021,9 @@ async def _read_meeting_mic_status(config: Any, meeting_id: str, job: Any) -> di
         )
     except (HTTPException, OSError, ValueError, TypeError, EmptyAudioError, AudioAdmissionError):
         state["split_playback_available"] = False
-        state["retry_available"] = state["recheck_available"] = False
+        state["retry_available"] = state["recheck_available"] = state[
+            "short_recheck_available"
+        ] = False
     return state
 
 
@@ -3029,10 +3031,14 @@ async def _read_meeting_mic_status(config: Any, meeting_id: str, job: Any) -> di
     "/meetings/{meeting_id}/mic-transcription/recheck",
     dependencies=[Depends(_meeting_mutation_lease)],
 )
-async def recheck_mic_transcription(request: Request, meeting_id: str) -> dict[str, Any]:
+async def recheck_mic_transcription(
+    request: Request, meeting_id: str, verify_short_speech: bool = False
+) -> dict[str, Any]:
     """기존 분리 녹음의 음성 근거만 재검사하고 현재 마이크 상태를 반환한다."""
     from core.mic_transcription import recheck_legacy_mic_gaps
     from core.pipeline import InvalidInputError
+    from core.retry_policy import TranscriptionTimeoutError
+    from steps.transcriber import ModelNotAvailableError, TranscriptionError
 
     config = _get_config(request)
     job = await asyncio.to_thread(_get_job_queue(request).queue.get_job_by_meeting_id, meeting_id)
@@ -3045,18 +3051,23 @@ async def recheck_mic_transcription(request: Request, meeting_id: str) -> dict[s
         )
     audio_path = _require_audio_in_config_base(config, Path(job.audio_path))
     try:
-        await recheck_legacy_mic_gaps(_get_pipeline_manager(request), audio_path, meeting_id)
+        await recheck_legacy_mic_gaps(
+            _get_pipeline_manager(request),
+            audio_path,
+            meeting_id,
+            verify_short_speech=verify_short_speech,
+        )
     except InvalidInputError as exc:
         raise HTTPException(
             status_code=_AUDIO_FAILURE_HTTP_STATUS[exc.failure_kind] if exc.failure_kind else 409,
             detail="녹음 파일을 검증할 수 없어 기존 마이크 기록을 보존했습니다.",
         ) from exc
-    except ImportError as exc:
+    except (ImportError, ModelNotAvailableError, TranscriptionTimeoutError) as exc:
         raise HTTPException(
             status_code=503,
-            detail="음성 검증 기능을 불러올 수 없어 기존 마이크 기록을 보존했습니다.",
+            detail="음성 검증을 완료할 수 없어 기존 마이크 기록을 보존했습니다. 다시 시도해 주세요.",
         ) from exc
-    except (OSError, ValueError, AudioAdmissionError, EmptyAudioError, RuntimeError) as exc:
+    except (OSError, ValueError, TranscriptionError, RuntimeError) as exc:
         logger.warning("마이크 구간 재검사 보류: %s (%s)", meeting_id, type(exc).__name__)
         raise HTTPException(
             status_code=409, detail="구간을 다시 확인할 수 없어 기존 마이크 기록을 보존했습니다."
