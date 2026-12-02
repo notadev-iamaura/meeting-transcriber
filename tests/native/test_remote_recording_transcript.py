@@ -341,7 +341,7 @@ async def test_short_korean_phrase_between_captions(
     phrase = "제 이름은 유나입니다."
     assert re.sub(r"[\W_]", "", recognized.full_text) == "제이름은유나입니다"
     assert verified_mic_caption_edges(candidates, rows, recognized.segments) == candidates
-    for index in (0, 1):
+    for index, text in ((0, f"{rows[0]['text']} {phrase}"), (1, f"{phrase} {rows[1]['text']}")):
         written = [dict(row) for row in rows]
-        written[index]["text"] += " " + phrase
+        written[index]["text"] = text
         assert not verified_mic_caption_edges(candidates, written, recognized.segments)
