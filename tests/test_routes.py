@@ -1734,6 +1734,11 @@ class TestRecordingEndpoints:
 
         with TestClient(app) as client:
             mock_recorder = self._setup_recorder(app)
+
+            def confirm_start(**_options: object) -> None:
+                mock_recorder.is_recording = True
+
+            mock_recorder.start_recording.side_effect = confirm_start
             response = client.post("/api/recording/start")
 
         assert response.status_code == 200

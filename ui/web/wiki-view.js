@@ -601,7 +601,7 @@
 
         WikiView.prototype._handleEmptyAction = function (action) {
             if (action === "record") {
-                App.apiRequest("/recording/start", { method: "POST" }).catch(function () {
+                App.startRecording().catch(function () {
                     Router.navigate("/app");
                 });
             } else if (action === "reindex") {

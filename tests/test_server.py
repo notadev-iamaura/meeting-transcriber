@@ -180,7 +180,6 @@ class TestRuntimeProfile:
     def test_desktop_기본값은_런타임_컴포넌트를_시작(self, tmp_path: Path) -> None:
         """기본 desktop 프로필이 기존 런타임 시작 동작을 유지하는지 확인한다."""
         from api.server import create_app
-        from ui.recording_notification import notify_recording_failure
 
         config = _make_test_config(tmp_path)
         app = create_app(config)
@@ -190,6 +189,7 @@ class TestRuntimeProfile:
             patch("search.hybrid_search.HybridSearchEngine", mocks["search_cls"]),
             patch("search.chat.ChatEngine", mocks["chat_cls"]),
             patch("steps.recorder.AudioRecorder", mocks["recorder_cls"]),
+            patch("ui.recording_notification.notify_recording_failure") as notify,
             patch("steps.zoom_detector.ZoomDetector", mocks["zoom_cls"]),
             patch("core.thermal_manager.ThermalManager", mocks["thermal_cls"]),
             patch("core.pipeline.PipelineManager", mocks["pipeline_cls"]),
@@ -200,25 +200,12 @@ class TestRuntimeProfile:
         ):
             assert app.state.runtime_profile == "desktop"
             assert app.state.recorder is mocks["recorder"]
-            mocks["recorder"].on_capture_failure.assert_called_once_with(notify_recording_failure)
+            mocks["recorder"].on_capture_failure.assert_called_once()
+            mocks["recorder"].get_status.return_value = {"last_error": {"phase": "startup"}}
+            mocks["recorder"].on_capture_failure.call_args.args[0]()
+            notify.assert_called_once_with("startup")
             assert app.state.zoom_detector is mocks["zoom"]
-            zoom_change = mocks["zoom"].on_meeting_change.call_args.args[0]
-            mocks["recorder"].start_recording = AsyncMock()
-            asyncio.run(zoom_change(True))
-            mocks["recorder"].track_zoom_topic.assert_called_once_with(
-                mocks["zoom"].observe_recording_topic.return_value
-            )
-            mocks["recorder"].stop_recording = AsyncMock()
-            asyncio.run(zoom_change(False))
-            mocks["recorder"].stop_recording.assert_awaited_once_with(
-                zoom_session=mocks["zoom"].observe_recording_topic.return_value
-            )
-            # 이미 사용자가 녹음 중이어서 자동 시작이 실패하면 기존 녹음의 이름은 그대로다.
-            mocks["recorder"].start_recording.side_effect = RuntimeError("이미 녹음 중")
-            asyncio.run(zoom_change(True))
-            asyncio.run(zoom_change(False))
-            assert mocks["recorder"].stop_recording.await_count == 1
-            assert mocks["recorder"].track_zoom_topic.call_count == 1
+            mocks["zoom"].bind_recorder.assert_called_once_with(mocks["recorder"])
             assert app.state.folder_watcher is mocks["watcher"]
             assert app.state.job_processor is mocks["processor"]
             assert (
