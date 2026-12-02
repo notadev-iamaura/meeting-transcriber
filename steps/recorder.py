@@ -20,8 +20,10 @@ import contextlib
 import json
 import logging
 import math
+import os
 import shutil
 import time
+import uuid
 import wave
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
@@ -61,6 +63,22 @@ _CAPTURE_ERROR_DOMAINS = (
     "AVFoundationErrorDomain",
     "other",
 )
+_CAPTURE_PROBLEMS = {
+    1: b"permission",
+    2: b"microphone",
+    3: b"layout",
+    5: b"aggregate_inputs",
+    6: b"stream_format",
+    7: b"input_buffers",
+}
+_CAPTURE_START_MESSAGES = {
+    b"permission": "시스템 설정에서 Recap의 마이크 권한을 허용해 주세요.",
+    b"microphone": "사용할 수 있는 마이크 입력을 찾지 못했습니다. Mac의 사운드 입력 설정을 확인해 주세요.",
+    b"layout": "마이크와 시스템 오디오의 입력 채널 구성을 확인하지 못했습니다.",
+    b"aggregate_inputs": "마이크와 Zoom 오디오의 입력 채널 구성이 준비되지 않았습니다. Mac의 입력 장치가 연결되면 다시 시작해 주세요.",
+    b"stream_format": "마이크와 Zoom 오디오의 입력 형식을 함께 사용할 수 없습니다. Mac의 사운드 입력 장치를 확인해 주세요.",
+    b"input_buffers": "Core Audio가 전달한 입력 프레임과 채널 구성이 일치하지 않습니다. Mac의 사운드 입력 장치를 확인해 주세요.",
+}
 
 
 @dataclass(frozen=True)
@@ -71,6 +89,7 @@ class _NativeCaptureFailure:
     error_domain: str
     error_code: int
     last_input_frame_at: str | None
+    frame_time_valid: bool = True
 
     @classmethod
     def from_line(cls, line: bytes) -> _NativeCaptureFailure | None:
@@ -100,7 +119,9 @@ class _NativeCaptureFailure:
                 frame_at = datetime.fromtimestamp(millis / 1000, UTC).isoformat(
                     timespec="milliseconds"
                 )
-        return cls(stage, error_domain, error_code, frame_at)
+        return cls(
+            stage, error_domain, error_code, frame_at, millis is None or frame_at is not None
+        )
 
 
 # === 에러 계층 ===
@@ -120,6 +141,17 @@ class FFmpegRecordError(RecorderError):
 
 class AudioDeviceError(RecorderError):
     """오디오 장치를 찾거나 사용할 수 없을 때 발생한다."""
+
+
+class CaptureStartError(AudioDeviceError):
+    """첫 입력 프레임 전에 종료된 네이티브 녹음의 단계와 안내."""
+
+    def __init__(self, message: str, stage: str) -> None:
+        super().__init__(message)
+        self.stage = stage
+        self.deferred_failure: dict[str, Any] | None = None
+        self.reported_failure: dict[str, Any] | None = None
+        self.generation = 0
 
 
 # === 상태 및 결과 ===
@@ -266,12 +298,14 @@ class AudioRecorder:
         self._duration_broadcast_task: asyncio.Task[None] | None = None
         self._capture_watchdog_task: asyncio.Task[None] | None = None
         self._capture_started_at = 0.0
+        self._start_generation = 0
         self._last_recording_error: dict[str, Any] | None = None
         self._last_stop: dict[str, Any] | None = None
         self._stop_reason = ""
         self._capture_failure_callback: Callable[[], None] | None = None
         self._split_level_meter = False
         self._capture_start_error: str | None = None
+        self._capture_meter_closed = False
         self._native_capture_failure: _NativeCaptureFailure | None = None
         self._native_capture_drain: asyncio.Task[None] | None = None
         self._last_meter_at: float | None = None
@@ -666,6 +700,8 @@ class AudioRecorder:
         *,
         observe_manual_zoom_topic: bool = False,
         zoom_meeting: bool = False,
+        defer_transient_zoom_error: bool = False,
+        retry_failure: CaptureStartError | None = None,
     ) -> None:
         """녹음을 시작한다.
 
@@ -681,6 +717,13 @@ class AudioRecorder:
             FFmpegRecordError: ffmpeg 프로세스 시작 실패 시
         """
         async with self._state_lock:
+            if retry_failure is not None and (
+                retry_failure.deferred_failure is None
+                or retry_failure.generation != self._start_generation
+            ):
+                raise AlreadyRecordingError(
+                    "이미 종료되거나 다른 녹음으로 대체된 시작 요청입니다."
+                )
             if self._cleanup_in_progress:
                 raise AlreadyRecordingError("녹음기를 정리 중입니다.")
             if self._state != RecordingState.IDLE:
@@ -691,21 +734,33 @@ class AudioRecorder:
                 return
 
             # 녹음 파일 경로 설정
+            self._start_generation += 1
+            if retry_failure is not None:
+                retry_failure.generation = self._start_generation
             if meeting_id is None:
                 meeting_id = datetime.now().strftime("meeting_%Y%m%d_%H%M%S")
             self._meeting_id = meeting_id
-            self._temp_dir.mkdir(parents=True, exist_ok=True)
-
             try:
+                self._temp_dir.mkdir(parents=True, exist_ok=True)
+                capture_id = meeting_id
+                paths = (
+                    folder / f"{meeting_id}{suffix}.wav"
+                    for folder in (self._temp_dir, self._audio_input_dir)
+                    for suffix in ("", "_mic", "_system")
+                )
+                if any(path.is_symlink() or path.exists() for path in paths):
+                    capture_id = f"{meeting_id}_{uuid.uuid4().hex}"
                 # 멀티트랙 vs 싱글트랙 분기
                 if self._multi_track:
-                    await self._start_multitrack_recording(meeting_id)
+                    await self._start_multitrack_recording(capture_id)
                 elif zoom_meeting and use_zoom_tap(self._recording_config):
-                    await self._start_zoom_capture(meeting_id)
+                    await self._start_zoom_capture(capture_id)
                 else:
-                    await self._start_singletrack_recording(meeting_id)
+                    await self._start_singletrack_recording(capture_id)
 
                 self._state = RecordingState.RECORDING
+                if retry_failure is not None:
+                    retry_failure.deferred_failure = None
                 self._start_time = time.time()
                 self._capture_started_at = time.monotonic()
                 self._last_recording_error = None
@@ -761,14 +816,58 @@ class AudioRecorder:
                 # start 도중 취소/예외가 발생하면 다음 요청이 IDLE 상태와 고아 없는
                 # 프로세스를 보도록 원자적으로 되돌린다.
                 failure = None
-                if isinstance(exc, AudioDeviceError) and zoom_meeting:
-                    failure = self._remember_recording_error(
-                        meeting_id, self._partial_recording_files(), message=str(exc)
+                if isinstance(exc, CaptureStartError) or (
+                    isinstance(exc, AudioDeviceError) and zoom_meeting
+                ):
+                    failure = self._recording_error_details(
+                        meeting_id,
+                        self._partial_recording_files(),
+                        message=str(exc),
+                        phase="startup",
+                        stage=exc.stage if isinstance(exc, CaptureStartError) else "startup",
                     )
+                    if (
+                        retry_failure is None
+                        and defer_transient_zoom_error
+                        and zoom_meeting
+                        and isinstance(exc, CaptureStartError)
+                        and failure["stage"] == "input_layout"
+                        and failure["error_domain"] == "RecapCapture"
+                        and failure["error_code"] == 5
+                        and failure["exit_code"] == 2
+                        and self._native_capture_failure is not None
+                        and self._native_capture_failure.frame_time_valid
+                        and not failure["partial_files_preserved"]
+                        and self._last_meter_at is None
+                        and failure["last_input_frame_at"] is None
+                    ):
+                        exc.deferred_failure = failure
+                        exc.generation = self._start_generation
+                        failure = None
+                elif isinstance(exc, Exception) and retry_failure is not None:
+                    failure = retry_failure.deferred_failure
+                if failure is not None and retry_failure is not None:
+                    failure = dict(
+                        failure,
+                        error=f"자동으로 한 번 더 시도했지만 녹음이 시작되지 않았습니다. {failure['error']}",
+                    )
+                    retry_failure.deferred_failure = None
                 await self._cleanup_failed_start()
                 if failure:
+                    self._set_recording_error(failure)
+                    if isinstance(exc, CaptureStartError):
+                        exc.reported_failure = failure.copy()
                     await self._broadcast_event("recording_error", failure)
                 raise
+
+    async def report_deferred_start_failure(self, error: CaptureStartError) -> None:
+        """다음 Zoom 활성 표본 없이 끝난 시작 시도의 최초 진단을 한 번만 알린다."""
+        async with self._state_lock:
+            failure, error.deferred_failure = error.deferred_failure, None
+            if failure is None or error.generation != self._start_generation or self.is_recording:
+                return
+            self._set_recording_error(failure)
+            await self._broadcast_event("recording_error", failure)
 
     async def _drain_pipe(self, stream: asyncio.StreamReader) -> None:
         """ffmpeg stdout/stderr를 EOF까지 계속 읽어 버린다.
@@ -805,6 +904,7 @@ class AudioRecorder:
                 failure = _NativeCaptureFailure.from_line(line)
                 if failure is not None:
                     self._native_capture_failure = failure
+                    self._first_audio_levels.set()
                     await self._drain_pipe(stream)
                     return
         except OSError:
@@ -815,7 +915,11 @@ class AudioRecorder:
         proc, drain = self._process, self._native_capture_drain
         if proc is None or drain is None:
             return
-        if isinstance(proc.returncode, int) and not drain.done():
+        if startup and proc.returncode is None:
+            # stdout EOF나 오류 행이 프로세스 종료 통지보다 먼저 도착할 수 있다.
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(proc.wait(), timeout=0.25)
+        if (startup or isinstance(proc.returncode, int)) and not drain.done():
             # EOF가 늦어져도 오류 알림과 실패 정리가 무기한 대기하지 않는다.
             await asyncio.wait((drain,), timeout=0.25)
         failure = self._native_capture_failure
@@ -865,12 +969,47 @@ class AudioRecorder:
     def _remember_recording_error(
         self, meeting_id: str | None, paths: list[Path], *, message: str | None = None
     ) -> dict[str, Any]:
-        """절대 경로와 시스템 오류를 제외한 사용자용 실패 상태를 보존한다."""
+        failure = self._recording_error_details(meeting_id, paths, message=message)
+        self._set_recording_error(failure)
+        return failure.copy()
+
+    @staticmethod
+    def _native_wav_has_pcm(path: Path) -> bool:
+        """헤더의 data 길이가 아직 0이어도 실제로 쓰인 PCM 프레임을 확인한다."""
+        try:
+            with (
+                open(
+                    path,
+                    "rb",
+                    opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK),
+                ) as raw,
+                wave.open(raw) as wav,
+            ):
+                return bool(
+                    os.fstat(raw.fileno()).st_size - raw.tell()
+                    >= wav.getnchannels() * wav.getsampwidth()
+                )
+        except (OSError, EOFError, wave.Error):
+            return False
+
+    def _recording_error_details(
+        self,
+        meeting_id: str | None,
+        paths: list[Path],
+        *,
+        message: str | None = None,
+        phase: str = "capture",
+        stage: str | None = None,
+    ) -> dict[str, Any]:
+        """보관 파일과 실제 오디오를 구분하고 최초 구조화 진단만 노출한다."""
         names: list[str] = []
+        has_audio = False
         for path in paths:
             try:
-                if path.is_file():
+                if not path.is_symlink() and path.is_file():
                     names.append(path.name)
+                    if phase == "startup" and not has_audio:
+                        has_audio = self._native_wav_has_pcm(path)
             except OSError:
                 logger.warning("부분 녹음 파일의 상태를 확인하지 못했습니다.")
         preservation = (
@@ -878,7 +1017,14 @@ class AudioRecorder:
             if names
             else "저장된 부분 파일을 확인하지 못했습니다."
         )
-        self._last_recording_error = {
+        diagnostic = self._native_capture_failure
+        exit_code = self._process.returncode if self._process else None
+        frame_at = diagnostic.last_input_frame_at if diagnostic else None
+        if frame_at is None and self._last_meter_at is not None:
+            frame_at = datetime.fromtimestamp(self._last_meter_at, UTC).isoformat(
+                timespec="milliseconds"
+            )
+        return {
             "meeting_id": meeting_id,
             "code": "capture_failed",
             "error": message
@@ -887,13 +1033,22 @@ class AudioRecorder:
             "acknowledged": False,
             "partial_files_preserved": bool(names),
             "partial_file_names": names,
+            "phase": phase,
+            "stage": diagnostic.stage if diagnostic else stage,
+            "error_domain": diagnostic.error_domain if diagnostic else None,
+            "error_code": diagnostic.error_code if diagnostic else None,
+            "exit_code": exit_code if type(exit_code) is int else None,
+            "last_input_frame_at": frame_at,
+            "partial_audio_detected": has_audio if phase == "startup" else None,
         }
+
+    def _set_recording_error(self, failure: dict[str, Any]) -> None:
+        self._last_recording_error = failure.copy()
         if self._capture_failure_callback is not None:
             try:
                 self._capture_failure_callback()
             except Exception:
                 logger.exception("녹음 실패 알림 콜백 오류")
-        return self._last_recording_error.copy()
 
     def acknowledge_recording_error(self, meeting_id: str | None, occurred_at: str) -> bool:
         """사용자가 실제로 본 오류에만 확인을 표시하고 부분 파일과 오류 상세를 보존한다."""
@@ -948,28 +1103,31 @@ class AudioRecorder:
                 finally:
                     await self._reset_recording_state()
 
-    async def _read_audio_levels(self, stream: asyncio.StreamReader) -> None:
+    async def _read_audio_levels(
+        self, stream: asyncio.StreamReader, *, require_frame: bool = False
+    ) -> None:
         """녹음기의 채널별 숫자만 읽고 최신 프레임을 메모리에 둔다."""
         meters = {
             b"lavfi.astats.1.RMS_level": "mic_dbfs",
             b"lavfi.astats.2.RMS_level": "system_dbfs",
         }
         frame: dict[str, float] = {}
+        valid_frame = not require_frame
         try:
             while line := await stream.readline():
                 key, _, value = line.strip().partition(b"=")
-                if key == b"capture-error":
-                    self._capture_start_error = {
-                        b"permission": "시스템 설정에서 Recap의 마이크 권한을 허용해 주세요.",
-                        b"microphone": "Recap에서 Mac의 내장 마이크를 찾지 못했습니다.",
-                        b"layout": "Core Audio에서 마이크와 Zoom 입력 채널을 열 수 없습니다.",
-                    }.get(
-                        value,
-                        "Zoom 소리를 열 수 없습니다. Recap의 시스템 오디오 녹음 권한을 확인해 주세요.",
+                if key == b"capture-error" and self._capture_start_error is None:
+                    self._capture_start_error = _CAPTURE_START_MESSAGES.get(
+                        value, "Core Audio가 녹음 입력을 시작하지 못했습니다."
                     )
+                    self._first_audio_levels.set()
                 if key.startswith(b"frame:"):
                     frame.clear()
-                if key not in meters:
+                    count = key[6:]
+                    valid_frame = not require_frame or (
+                        len(count) <= 20 and count.isdigit() and int(count) > 0
+                    )
+                if not valid_frame or key not in meters:
                     continue
                 try:
                     level = float(value)
@@ -985,6 +1143,7 @@ class AudioRecorder:
         except (ValueError, OSError):
             await self._drain_pipe(stream)
         finally:
+            self._capture_meter_closed = True
             self._first_audio_levels.set()
 
     def _recent_audio_levels(self) -> dict[str, float] | None:
@@ -1002,8 +1161,12 @@ class AudioRecorder:
     ) -> None:
         """프로세스의 stdout/stderr를 백그라운드에서 drain하기 시작한다."""
         if proc.stdout is not None:
-            reader = self._read_audio_levels if split_meter else self._drain_pipe
-            self._pipe_drain_tasks.append(asyncio.create_task(reader(proc.stdout)))
+            read = (
+                self._read_audio_levels(proc.stdout, require_frame=native_capture)
+                if split_meter
+                else self._drain_pipe(proc.stdout)
+            )
+            self._pipe_drain_tasks.append(asyncio.create_task(read))
         if proc.stderr is not None:
             if native_capture:
                 self._native_capture_drain = asyncio.create_task(
@@ -1032,7 +1195,7 @@ class AudioRecorder:
 
         cmd = [
             "ffmpeg",
-            "-y",
+            "-n",
             "-f",
             "avfoundation",
             "-i",
@@ -1096,10 +1259,10 @@ class AudioRecorder:
         try:
             cmd = await checker.tap_command(output, self._sample_rate)
         except (ZoomActivityError, OSError) as exc:
-            raise AudioDeviceError("Recap의 Zoom 오디오 모듈을 준비할 수 없습니다.") from exc
-        self._current_device = AudioDevice(
-            -1, "내장 마이크 + Zoom (Core Audio Tap)", is_aggregate=True
-        )
+            raise CaptureStartError(
+                "Recap의 Zoom 오디오 모듈을 준비할 수 없습니다.", "helper_prepare"
+            ) from exc
+        self._current_device = AudioDevice(-1, "마이크 + Zoom (Core Audio Tap)", is_aggregate=True)
         self._current_file = output
         await self._launch_capture(cmd, True, True, self._recording_config.permission_wait_seconds)
 
@@ -1111,6 +1274,7 @@ class AudioRecorder:
             self._first_audio_levels.clear()
             self._audio_levels = None
             self._capture_start_error = None
+            self._capture_meter_closed = False
             self._process = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdin=asyncio.subprocess.PIPE,
@@ -1123,25 +1287,57 @@ class AudioRecorder:
             )
         except FileNotFoundError as e:
             if native_capture:
-                raise AudioDeviceError("CoreAudio 분리 녹음 실행 파일을 찾을 수 없습니다.") from e
+                raise CaptureStartError(
+                    "CoreAudio 분리 녹음 실행 파일을 찾을 수 없습니다.", "helper_launch"
+                ) from e
             raise FFmpegRecordError(
                 "ffmpeg가 설치되어 있지 않습니다. 'brew install ffmpeg'로 설치하세요."
             ) from e
         except OSError as e:
+            if native_capture:
+                raise CaptureStartError(
+                    "Core Audio 녹음 모듈을 실행하지 못했습니다.", "helper_launch"
+                ) from e
             raise FFmpegRecordError(f"녹음 프로세스 시작 실패: {e}") from e
         if native_capture:
             try:
                 await asyncio.wait_for(self._first_audio_levels.wait(), timeout=timeout)
             except TimeoutError as e:
                 await self._log_native_capture_failure(startup=True)
-                raise AudioDeviceError(
-                    "CoreAudio 녹음에서 입력을 받지 못했습니다. 마이크와 시스템 오디오 녹음 권한을 확인해 주세요."
-                ) from e
-            if self._audio_levels is None or self._process.returncode is not None:
+                raise self._native_start_error("first_frame_wait") from e
+            if (
+                self._audio_levels is None
+                or self._process.returncode is not None
+                or self._native_capture_failure is not None
+                or self._capture_start_error
+                or self._capture_meter_closed
+            ):
                 await self._log_native_capture_failure(startup=True)
-                raise AudioDeviceError(
-                    self._capture_start_error or "CoreAudio 녹음이 입력을 받기 전에 종료됐습니다."
+                raise self._native_start_error("startup")
+            if self._current_file is None or not self._native_wav_has_pcm(self._current_file):
+                raise CaptureStartError(
+                    "입력 미터는 수신했지만 녹음 파일에서 첫 오디오 프레임을 확인하지 못했습니다.",
+                    "wav_write",
                 )
+
+    def _native_start_error(self, stage: str) -> CaptureStartError:
+        failure = self._native_capture_failure
+        message = self._capture_start_error
+        if failure is not None:
+            stage = failure.stage
+            if failure.error_domain == "RecapCapture":
+                message = _CAPTURE_START_MESSAGES.get(
+                    _CAPTURE_PROBLEMS.get(failure.error_code, b""), message
+                )
+            if stage in {"wav_write", "wav_finalize"}:
+                message = "녹음 파일을 저장하지 못했습니다. 저장 공간과 녹음 폴더의 쓰기 권한을 확인해 주세요."
+        if message is None:
+            message = (
+                "제한 시간 안에 첫 입력 프레임을 받지 못했습니다. Mac의 입력 장치와 녹음 권한을 확인해 주세요."
+                if stage == "first_frame_wait"
+                else "Core Audio 녹음기가 첫 입력을 받기 전에 종료됐습니다."
+            )
+        return CaptureStartError(message, stage)
 
     async def _select_devices_multitrack(self) -> dict[str, AudioDevice]:
         """멀티트랙 녹음용 장치를 선택한다.
@@ -1214,7 +1410,7 @@ class AudioRecorder:
             self._current_file = output_file
             cmd = [
                 "ffmpeg",
-                "-y",
+                "-n",
                 "-f",
                 "avfoundation",
                 "-i",
@@ -1249,7 +1445,7 @@ class AudioRecorder:
 
             cmd = [
                 "ffmpeg",
-                "-y",
+                "-n",
                 "-f",
                 "avfoundation",
                 "-i",

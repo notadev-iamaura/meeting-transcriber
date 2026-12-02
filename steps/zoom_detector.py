@@ -18,11 +18,14 @@ import asyncio
 import contextlib
 import logging
 from collections.abc import Callable, Coroutine
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from config import AppConfig, get_config
 from core.zoom_topic import ZoomTopicObservation
 from steps.zoom_activity import ZoomAudioActivityChecker
+
+if TYPE_CHECKING:
+    from steps.recorder import AudioRecorder, CaptureStartError
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +110,12 @@ class ZoomDetector:
         self._sync_callbacks: list[SyncCallback] = []
         self._async_callbacks: list[AsyncCallback] = []
         self._recording_topic: ZoomTopicObservation | None = None
+        self._recorder: AudioRecorder | None = None
+        self._auto_session: ZoomTopicObservation | None = None
+        self._pending_start: CaptureStartError | None = None
+        self._manual_generation = 0
+        self._confirmed_audio = False
+        self._sample_lock = asyncio.Lock()
 
         logger.info(
             f"ZoomDetector 초기화: "
@@ -128,6 +137,97 @@ class ZoomDetector:
         """자동 녹음이 시작된 현재 회의 한 건에만 주제 관측을 연결한다."""
         self._recording_topic = ZoomTopicObservation()
         return self._recording_topic
+
+    def bind_recorder(self, recorder: AudioRecorder) -> None:
+        """회의 변화와 다음 실제 오디오 표본에 자동 녹음기를 연결한다."""
+        self._recorder = recorder
+
+    def cancel_recording_retry(self) -> None:
+        """수동 시작·정지가 먼저 접수되면 진행 중인 자동 시작도 재예약할 수 없다."""
+        self._manual_generation += 1
+        self._pending_start = None
+
+    async def _start_recording(
+        self, *, allow_retry: bool, retry_failure: CaptureStartError | None = None
+    ) -> None:
+        from steps.recorder import CaptureStartError
+
+        recorder = self._recorder
+        assert recorder is not None
+        generation = self._manual_generation
+        try:
+            await recorder.start_recording(
+                zoom_meeting=True,
+                defer_transient_zoom_error=allow_retry,
+                retry_failure=retry_failure,
+            )
+        except CaptureStartError as exc:
+            if (
+                allow_retry
+                and exc.deferred_failure is not None
+                and generation == self._manual_generation
+            ):
+                self._pending_start = exc
+            logger.warning("Zoom 자동 녹음 시작 실패: %s", exc)
+        except Exception as exc:
+            logger.error("Zoom 자동 녹음 시작 실패: %s", exc)
+        else:
+            if recorder.is_recording:
+                self._auto_session = self.observe_recording_topic()
+                recorder.track_zoom_topic(self._auto_session)
+        # 두 번째 시도가 녹음기의 성공·실패 처리에 이르지 못한 경우도 최초 진단을 전달한다.
+        if (
+            retry_failure is not None
+            and retry_failure.deferred_failure is not None
+            and generation == self._manual_generation
+        ):
+            await recorder.report_deferred_start_failure(retry_failure)
+
+    async def _on_recording_change(self, active: bool) -> None:
+        if active:
+            logger.info("Zoom 회의 감지 → 자동 녹음 시작")
+            await self._start_recording(allow_retry=self._confirmed_audio)
+        elif self._auto_session is not None:
+            recorder = self._recorder
+            assert recorder is not None
+            session, self._auto_session = self._auto_session, None
+            try:
+                await recorder.stop_recording(zoom_session=session)
+            except Exception as exc:
+                logger.error("Zoom 자동 녹음 정지 실패: %s", exc)
+
+    async def _finish_pending_start(self, active: bool) -> None:
+        failure, self._pending_start = self._pending_start, None
+        if failure is None:
+            return
+        recorder = self._recorder
+        assert recorder is not None
+        if recorder.is_recording:
+            return
+        if (
+            active
+            and self._config.recording.enabled
+            and self._config.recording.auto_record_on_zoom
+        ):
+            logger.info("Zoom 오디오 활동 재확인 → 입력 장치 준비 후 자동 녹음 한 번 더 시도")
+            await self._start_recording(allow_retry=False, retry_failure=failure)
+        else:
+            await recorder.report_deferred_start_failure(failure)
+
+    async def _sample_meeting(self) -> bool:
+        """한 번의 확인 결과로 보류된 시작과 회의 전이를 순서대로 처리한다."""
+        async with self._sample_lock:
+            self._confirmed_audio = False
+            try:
+                active = await self._check_zoom_process()
+            except ProcessCheckError:
+                await self._finish_pending_start(False)
+                raise
+            await self._finish_pending_start(active and self._confirmed_audio)
+            changed = await self._handle_state_change(active, notify=False)
+        if changed:
+            await self._notify_callbacks(active)
+        return active
 
     def on_meeting_change(self, callback: SyncCallback | AsyncCallback) -> None:
         """미팅 상태 변화 콜백을 등록한다.
@@ -160,6 +260,7 @@ class ZoomDetector:
         """
         try:
             result = await self._activity_checker.check()
+            self._confirmed_audio = result.source == "coreaudio" and result.active
             logger.debug(
                 f"Zoom 활동 확인: active={result.active}, "
                 f"source={result.source}, processes={result.process_count}"
@@ -204,7 +305,7 @@ class ZoomDetector:
                 cb_name = getattr(async_cb, "__name__", repr(async_cb))
                 logger.error(f"비동기 콜백 실행 에러 ({cb_name}): {e}")
 
-    async def _handle_state_change(self, is_active: bool) -> None:
+    async def _handle_state_change(self, is_active: bool, *, notify: bool = True) -> bool:
         """미팅 상태 변화를 처리한다.
 
         이전 상태와 다른 경우에만 이벤트를 발행하고 콜백을 호출한다.
@@ -214,7 +315,7 @@ class ZoomDetector:
             is_active: 현재 미팅 활성 상태
         """
         if is_active == self._is_meeting_active:
-            return  # 상태 변화 없음
+            return False
 
         self._is_meeting_active = is_active
         self._recording_topic = None
@@ -224,13 +325,16 @@ class ZoomDetector:
             logger.info("Zoom 미팅 시작 감지")
             self.meeting_started_event.set()
             self.meeting_ended_event.clear()
-            await self._notify_callbacks(True)
         else:
             # 미팅 종료
             logger.info("Zoom 미팅 종료 감지")
             self.meeting_ended_event.set()
             self.meeting_started_event.clear()
-            await self._notify_callbacks(False)
+        if self._recorder is not None:
+            await self._on_recording_change(is_active)
+        if notify:
+            await self._notify_callbacks(is_active)
+        return True
 
     async def _poll_loop(self) -> None:
         """Zoom 프로세스 감지 폴링 루프.
@@ -251,8 +355,7 @@ class ZoomDetector:
 
         while self._is_running:
             try:
-                is_active = await self._check_zoom_process()
-                await self._handle_state_change(is_active)
+                is_active = await self._sample_meeting()
                 if is_active and self._recording_topic is not None:
                     (
                         topic,
@@ -311,12 +414,11 @@ class ZoomDetector:
         # 직접 True 로 설정하면 폴링 루프의 단락(if is_active == self._is_meeting_active)
         # 때문에 콜백이 영원히 호출되지 않는 버그가 있었다.
         try:
-            initial_active = await self._check_zoom_process()
+            initial_active = await self._sample_meeting()
             if initial_active:
                 # 기본값 self._is_meeting_active=False 와 다르므로 _handle_state_change 가
                 # 시작 콜백(_notify_callbacks(True)) 을 호출한다.
                 logger.info("초기 상태: Zoom 미팅 진행 중 (시작 콜백 호출)")
-                await self._handle_state_change(True)
             else:
                 # 초기에 활성 아님 → 상태 전이 없으므로 콜백 미호출이 정상.
                 # 다만 종료 이벤트는 명시적으로 설정해 대기 중인 코드가 즉시 진행되도록 한다.
@@ -348,6 +450,8 @@ class ZoomDetector:
             return
 
         self._is_running = False
+        self.cancel_recording_retry()
+        self._auto_session = None
 
         if self._poll_task is not None:
             self._poll_task.cancel()
@@ -374,9 +478,7 @@ class ZoomDetector:
         Raises:
             ProcessCheckError: pgrep 실행 실패 시
         """
-        is_active = await self._check_zoom_process()
-        await self._handle_state_change(is_active)
-        return is_active
+        return await self._sample_meeting()
 
     def reset_events(self) -> None:
         """이벤트 상태를 초기화한다. 테스트 용도."""

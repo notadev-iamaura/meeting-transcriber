@@ -214,7 +214,7 @@ class ZoomAudioActivityChecker:
         return payload
 
     async def tap_command(self, output: Path, sample_rate: int) -> list[str]:
-        """Zoom 프로세스 탭과 내장 마이크를 함께 여는 명령을 준비한다."""
+        """Zoom 프로세스 탭과 마이크를 함께 여는 명령을 준비한다."""
         await self._ensure_helper_compiled()
         return [str(self._helper_binary), "--record-zoom", str(output), str(sample_rate)]
 

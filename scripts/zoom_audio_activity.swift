@@ -135,9 +135,10 @@ func getInputChannelCount(_ deviceID: AudioObjectID) -> Int? {
     getChannelCount(deviceID, kAudioObjectPropertyScopeInput)
 }
 
-func aggregateSourceUIDs(_ deviceID: AudioObjectID) -> [String]? {
+func aggregateSourceUIDs(_ deviceID: AudioObjectID,
+                         _ selector: AudioObjectPropertySelector = kAudioAggregateDevicePropertyFullSubDeviceList) -> [String]? {
     var address = AudioObjectPropertyAddress(
-        mSelector: kAudioAggregateDevicePropertyFullSubDeviceList,
+        mSelector: selector,
         mScope: kAudioObjectPropertyScopeGlobal,
         mElement: kAudioObjectPropertyElementMain
     )
@@ -266,6 +267,7 @@ private enum CaptureStage: String, Encodable {
 
 private enum CaptureProblem: Int, Error {
     case permission = 1, microphone = 2, layout = 3, writerOverrun = 4
+    case aggregateInputs = 5, streamFormat = 6, inputBuffers = 7
 }
 
 private struct CaptureFailure: Error, Encodable {
@@ -315,6 +317,9 @@ private func reportCaptureFailure(_ error: Error) {
     case .permission: print("capture-error=permission")
     case .microphone: print("capture-error=microphone")
     case .layout: print("capture-error=layout")
+    case .aggregateInputs: print("capture-error=aggregate_inputs")
+    case .streamFormat: print("capture-error=stream_format")
+    case .inputBuffers: print("capture-error=input_buffers")
     default: print("capture-error=coreaudio")
     }
 }
@@ -672,62 +677,261 @@ private final class ZoomTapRoute {
     }
 }
 
-private func tapInputFormat(_ device: AudioObjectID) throws -> AVAudioFormat {
-    let streams = try getObjectIDs(device, kAudioDevicePropertyStreams, scope: kAudioObjectPropertyScopeInput)
-    var channels: UInt32 = 0
-    var rate = 0.0
-    for stream in streams {
-        var address = AudioObjectPropertyAddress(mSelector: kAudioStreamPropertyVirtualFormat,
-            mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-        var asbd = AudioStreamBasicDescription()
-        var size = UInt32(MemoryLayout.size(ofValue: asbd))
-        try audioCheck(AudioObjectGetPropertyData(stream, &address, 0, nil, &size, &asbd))
-        guard asbd.mFormatID == kAudioFormatLinearPCM, asbd.mFormatFlags & kAudioFormatFlagIsFloat != 0,
-              asbd.mBitsPerChannel == 32, asbd.mSampleRate > 0,
-              rate == 0 || rate == asbd.mSampleRate else { throw CaptureProblem.layout }
-        rate = asbd.mSampleRate
-        channels += asbd.mChannelsPerFrame
-    }
-    guard channels == 3, let layout = AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | channels)
-    else { throw CaptureProblem.layout }
-    return AVAudioFormat(standardFormatWithSampleRate: rate, channelLayout: layout)
-}
+private enum TapPCM: Equatable {
+    case float32, float64, int16, int24, int24Low, int24High, int32
 
-// HAL의 버퍼는 콜백 동안만 유효하다. 데이터만 복사하고 변환·디스크 쓰기는 직렬 큐에서 한다.
-private func copyTapFrame(_ buffers: UnsafePointer<AudioBufferList>, format: AVAudioFormat) throws -> AVAudioPCMBuffer? {
-    let inputs = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: buffers))
-    guard let first = inputs.first, first.mNumberChannels > 0 else { return nil }
-    let frames = first.mDataByteSize / (4 * first.mNumberChannels)
-    guard frames > 0 else { return nil }
-    guard let frame = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames),
-          let planes = frame.floatChannelData else { throw CaptureProblem.layout }
-    frame.frameLength = frames
-    var channel = 0
-    for buffer in inputs {
-        let n = Int(buffer.mNumberChannels)
-        guard n > 0, channel + n <= 3, Int(buffer.mDataByteSize) == Int(frames) * n * 4,
-              let samples = buffer.mData?.assumingMemoryBound(to: Float.self) else { throw CaptureProblem.layout }
-        for c in 0..<n {
-            if n == 1 { planes[channel].update(from: samples, count: Int(frames)) }
-            else { for i in 0..<Int(frames) { planes[channel][i] = samples[i * n + c] } }
-            channel += 1
+    init(_ f: AudioStreamBasicDescription) throws {
+        let flags = f.mFormatFlags
+        let count = flags & kAudioFormatFlagIsNonInterleaved == 0 ? f.mChannelsPerFrame : 1
+        guard f.mFormatID == kAudioFormatLinearPCM,
+              flags & (kAudioFormatFlagIsBigEndian | kLinearPCMFormatFlagsSampleFractionMask) == 0,
+              count > 0, f.mBytesPerFrame % count == 0, f.mFramesPerPacket > 0,
+              UInt64(f.mFramesPerPacket) * UInt64(f.mBytesPerFrame) == UInt64(f.mBytesPerPacket)
+        else { throw CaptureProblem.streamFormat }
+        let bytes = f.mBytesPerFrame / count
+        if flags & kAudioFormatFlagIsFloat != 0 && flags & kAudioFormatFlagIsSignedInteger == 0 {
+            switch (f.mBitsPerChannel, bytes) {
+            case (32, 4): self = .float32
+            case (64, 8): self = .float64
+            default: throw CaptureProblem.streamFormat
+            }
+        } else if flags & kAudioFormatFlagIsSignedInteger != 0 && flags & kAudioFormatFlagIsFloat == 0 {
+            switch (f.mBitsPerChannel, bytes) {
+            case (16, 2): self = .int16
+            case (24, 3): self = .int24
+            case (24, 4): self = flags & kAudioFormatFlagIsAlignedHigh == 0 ? .int24Low : .int24High
+            case (32, 4): self = .int32
+            default: throw CaptureProblem.streamFormat
+            }
+        } else { throw CaptureProblem.streamFormat }
+    }
+
+    var bytes: Int {
+        switch self {
+        case .float64: return 8
+        case .int16: return 2
+        case .int24: return 3
+        default: return 4
         }
     }
-    guard channel == 3 else { throw CaptureProblem.layout }
+
+    func sample(_ data: UnsafeRawPointer, _ index: Int) -> Float {
+        switch self {
+        case .float32: return data.loadUnaligned(fromByteOffset: index * 4, as: Float.self)
+        case .float64: return Float(data.loadUnaligned(fromByteOffset: index * 8, as: Double.self))
+        case .int16: return Float(data.loadUnaligned(fromByteOffset: index * 2, as: Int16.self)) / 32768
+        case .int24:
+            let ptr = data.advanced(by: index * 3).assumingMemoryBound(to: UInt8.self)
+            return Float(Int32(Int8(bitPattern: ptr[2])) << 16 | Int32(ptr[1]) << 8 | Int32(ptr[0])) / 8388608
+        case .int24Low:
+            let value = data.loadUnaligned(fromByteOffset: index * 4, as: Int32.self)
+            return Float(value << 8) / 2147483648
+        case .int24High:
+            let value = data.loadUnaligned(fromByteOffset: index * 4, as: Int32.self)
+            return Float(value >> 8) / 8388608
+        case .int32: return Float(data.loadUnaligned(fromByteOffset: index * 4, as: Int32.self)) / 2147483648
+        }
+    }
+}
+
+private struct TapInputLayout {
+    let micChannels: Int
+    let tapChannels: Int
+    let micFirst: Bool
+    let channelPCM: [TapPCM]
+    let format: AVAudioFormat
+
+    init(micChannels: Int, tapChannels: Int, streams: [AudioStreamBasicDescription], micFirst: Bool = true) throws {
+        guard (1...2).contains(micChannels), (1...2).contains(tapChannels),
+              let rate = streams.first?.mSampleRate,
+              streams.reduce(0, { $0 + Int($1.mChannelsPerFrame) }) == micChannels + tapChannels
+        else { throw CaptureProblem.aggregateInputs }
+        var channels: [TapPCM] = []
+        for stream in streams {
+            guard rate.isFinite, rate > 0, stream.mSampleRate == rate, stream.mChannelsPerFrame > 0
+            else { throw CaptureProblem.streamFormat }
+            channels += Array(repeating: try TapPCM(stream), count: Int(stream.mChannelsPerFrame))
+        }
+        guard let layout = AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | 3)
+        else { throw CaptureProblem.layout }
+        self.micChannels = micChannels
+        self.tapChannels = tapChannels
+        self.micFirst = micFirst
+        channelPCM = channels
+        format = AVAudioFormat(standardFormatWithSampleRate: rate, channelLayout: layout)
+    }
+}
+
+private func streamDescription(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector) throws -> AudioStreamBasicDescription {
+    var address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
+                                             mElement: kAudioObjectPropertyElementMain)
+    var asbd = AudioStreamBasicDescription()
+    var size = UInt32(MemoryLayout.size(ofValue: asbd))
+    try audioCheck(AudioObjectGetPropertyData(object, &address, 0, nil, &size, &asbd))
+    guard size == MemoryLayout.size(ofValue: asbd) else { throw CaptureProblem.streamFormat }
+    return asbd
+}
+
+private struct TapStream {
+    let id: AudioObjectID
+    let asbd: AudioStreamBasicDescription
+    var width: Int { Int(asbd.mChannelsPerFrame) }
+}
+
+private func inputStreams(_ device: AudioObjectID) throws -> [TapStream] {
+    let ids = try getObjectIDs(device, kAudioDevicePropertyStreams, scope: kAudioObjectPropertyScopeInput)
+    var channels = 0
+    return try ids.map { id in
+        guard let start = getUInt32Property(id, kAudioStreamPropertyStartingChannel),
+              Int(start) == channels + 1 else { throw CaptureProblem.aggregateInputs }
+        let stream = try streamDescription(id, kAudioStreamPropertyVirtualFormat)
+        channels += Int(stream.mChannelsPerFrame)
+        return TapStream(id: id, asbd: stream)
+    }
+}
+
+private func microphoneFirst(streams: [TapStream], microphone: [TapStream],
+                             tapChannels: Int, beforeTap: [TapStream]) throws -> Bool {
+    // 탭을 붙이기 전후에 같은 스트림이 같은 폭으로 있으면 마이크의 위치를 직접 식별한다.
+    // 두 소스의 채널 구성이 구별되면 단일 프로세스 탭의 실제 채널 수와도 대조한다.
+    let widths = streams.map(\.width)
+    let micWidths = microphone.map(\.width)
+    let first = widths == micWidths + [tapChannels]
+    let last = widths == [tapChannels] + micWidths
+    guard first || last else { throw CaptureProblem.aggregateInputs }
+    if first != last { return first }
+    let ids = streams.map(\.id)
+    let previous = beforeTap.isEmpty ? microphone : beforeTap
+    guard previous.map(\.width) == micWidths else { throw CaptureProblem.aggregateInputs }
+    let oldIDs = previous.map(\.id)
+    let isFirst = ids.prefix(oldIDs.count).elementsEqual(oldIDs)
+    let isLast = ids.suffix(oldIDs.count).elementsEqual(oldIDs)
+    guard isFirst != isLast else { throw CaptureProblem.aggregateInputs }
+    return isFirst
+}
+
+@available(macOS 14.2, *)
+private func tapInputLayout(_ aggregate: AudioObjectID, mic: AudioObjectID, micUID: String,
+                            tap: AudioObjectID, tapUID: String, beforeTap: [TapStream]) throws -> TapInputLayout {
+    guard aggregateSourceUIDs(aggregate) == [micUID],
+          aggregateSourceUIDs(aggregate, kAudioAggregateDevicePropertyTapList) == [tapUID],
+          let micChannels = getInputChannelCount(mic), (1...2).contains(micChannels)
+    else { throw CaptureProblem.aggregateInputs }
+    let tapChannels = Int(try streamDescription(tap, kAudioTapPropertyFormat).mChannelsPerFrame)
+    guard (1...2).contains(tapChannels), getInputChannelCount(aggregate) == micChannels + tapChannels
+    else { throw CaptureProblem.aggregateInputs }
+    let streams = try inputStreams(aggregate)
+    let physical = try inputStreams(mic)
+    guard physical.reduce(0, { $0 + $1.width }) == micChannels else { throw CaptureProblem.aggregateInputs }
+    let first = try microphoneFirst(streams: streams, microphone: physical, tapChannels: tapChannels, beforeTap: beforeTap)
+    return try TapInputLayout(micChannels: micChannels, tapChannels: tapChannels,
+                              streams: streams.map(\.asbd), micFirst: first)
+}
+
+private func settledTapInputLayout<T>(attempts: Int = 41, pause: () -> Void = { Thread.sleep(forTimeInterval: 0.05) },
+                                     deadline: TimeInterval = .infinity,
+                                     read: () throws -> T) throws -> T {
+    for attempt in 1...max(1, attempts) {
+        do { return try read() }
+        catch {
+            if attempt >= attempts || ProcessInfo.processInfo.systemUptime >= deadline {
+                throw CaptureFailure(error, stage: .inputLayout)
+            }
+            pause()
+        }
+    }
+    throw CaptureFailure(CaptureProblem.aggregateInputs, stage: .inputLayout)
+}
+
+// HAL 버퍼는 콜백 동안만 유효하다. 물리 입력만 모노로 모으고 탭의 좌·우는 그대로 복사한다.
+private func copyTapFrame(_ buffers: UnsafePointer<AudioBufferList>, layout: TapInputLayout,
+                          waitingForInput: Bool = false) throws -> AVAudioPCMBuffer? {
+    let inputs = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: buffers))
+    guard inputs.contains(where: { $0.mDataByteSize != 0 }) else { return nil }
+    var channel = 0
+    var frames = 0
+    var missing = false
+    for input in inputs {
+        let n = Int(input.mNumberChannels)
+        guard n > 0, channel + n <= layout.channelPCM.count
+        else { throw CaptureProblem.inputBuffers }
+        let pcm = layout.channelPCM[channel]
+        let stride = pcm.bytes * n
+        let size = Int(input.mDataByteSize)
+        guard layout.channelPCM[channel..<(channel + n)].allSatisfy({ $0 == pcm }),
+              size % stride == 0, size == 0 || frames == 0 || frames == size / stride
+        else { throw CaptureProblem.inputBuffers }
+        if size > 0 { frames = size / stride }
+        if size == 0 || input.mData == nil { missing = true }
+        channel += n
+    }
+    guard channel == layout.channelPCM.count else { throw CaptureProblem.inputBuffers }
+    if frames == 0 || (missing && waitingForInput) { return nil }
+    guard !missing, let frame = AVAudioPCMBuffer(pcmFormat: layout.format, frameCapacity: AVAudioFrameCount(frames)),
+          let planes = frame.floatChannelData else { throw CaptureProblem.inputBuffers }
+    frame.frameLength = AVAudioFrameCount(frames)
+    channel = 0
+    let gain = 1 / Float(layout.micChannels)
+    for input in inputs {
+        let n = Int(input.mNumberChannels)
+        let data = UnsafeRawPointer(input.mData!)
+        let pcm = layout.channelPCM[channel]
+        for c in 0..<n {
+            let raw = channel + c
+            let source = layout.micFirst ? raw : (raw + layout.micChannels) % layout.channelPCM.count
+            let dest = planes[source < layout.micChannels ? 0 : 1 + source - layout.micChannels]
+            if n == 1 && pcm == .float32 && (source >= layout.micChannels || layout.micChannels == 1) {
+                dest.update(from: data.assumingMemoryBound(to: Float.self), count: frames)
+            } else if source >= layout.micChannels || layout.micChannels == 1 {
+                for i in 0..<frames { dest[i] = pcm.sample(data, i * n + c) }
+            } else if source == 0 {
+                for i in 0..<frames { dest[i] = gain * pcm.sample(data, i * n + c) }
+            } else {
+                for i in 0..<frames { dest[i] += gain * pcm.sample(data, i * n + c) }
+            }
+        }
+        channel += n
+    }
+    if layout.tapChannels == 1 { planes[2].update(from: planes[1], count: frames) }
     return frame
 }
 
-private func recordTapDevice(_ device: AudioObjectID, format: AVAudioFormat, path: String,
+private final class TapFrameReader {
+    let layout: TapInputLayout
+    private var hasFrame = false
+    private var waitingSince: TimeInterval?
+
+    init(layout: TapInputLayout) { self.layout = layout }
+
+    func next(_ buffers: UnsafePointer<AudioBufferList>,
+              now: @autoclosure () -> TimeInterval = ProcessInfo.processInfo.systemUptime) throws -> AVAudioPCMBuffer? {
+        if let frame = try copyTapFrame(buffers, layout: layout, waitingForInput: !hasFrame) {
+            hasFrame = true
+            waitingSince = nil
+            return frame
+        }
+        let time = now()
+        if let since = waitingSince, time - since >= 0.5 { throw CaptureProblem.inputBuffers }
+        if waitingSince == nil { waitingSince = time }
+        return nil
+    }
+}
+
+private func recordTapDevice(_ device: AudioObjectID, inputLayout: TapInputLayout, path: String,
                             rate: UInt32, playback: @escaping (AVAudioPCMBuffer) -> Void) throws {
+    let format = inputLayout.format
     guard let layout = format.channelLayout else { throw CaptureProblem.layout }
     let pcm = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: Double(rate),
                             interleaved: true, channelLayout: layout)
     guard let converter = AVAudioConverter(from: format, to: pcm) else { throw CaptureProblem.layout }
     let fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, S_IRUSR | S_IWUSR)
-    guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+    guard fd >= 0 else {
+        throw CaptureFailure(NSError(domain: NSPOSIXErrorDomain, code: Int(errno)), stage: .wavWrite)
+    }
     let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     let state = try SplitRecording(output: file, rate: rate, mic: 0)
-    try file.write(contentsOf: wavHeader(rate: rate, frames: 0))
+    do { try file.write(contentsOf: wavHeader(rate: rate, frames: 0)) }
+    catch { throw CaptureFailure(error, stage: .wavWrite) }
     let io = DispatchQueue(label: "recap.zoom.input", qos: .userInteractive)
     let writer = DispatchQueue(label: "recap.zoom.wav", qos: .userInitiated)
     let slots = DispatchSemaphore(value: 32)
@@ -746,10 +950,11 @@ private func recordTapDevice(_ device: AudioObjectID, format: AVAudioFormat, pat
         guard result != .error, let pointer = out.int16ChannelData else { throw CaptureProblem.layout }
         try state.append(pointer[0], frames: Int(out.frameLength))
     }
+    let reader = TapFrameReader(layout: inputLayout)
     var proc: AudioDeviceIOProcID?
     try audioCheck(AudioDeviceCreateIOProcIDWithBlock(&proc, device, io) { _, buffers, _, _, _ in
         do {
-            guard let frame = try copyTapFrame(buffers, format: format) else { return }
+            guard let frame = try reader.next(buffers) else { return }
             state.observeInputFrame()
             guard slots.wait(timeout: .now()) == .success else {
                 writer.async { state.recordFailure(CaptureProblem.writerOverrun, stage: .writerQueue) }
@@ -780,15 +985,40 @@ private func recordTapDevice(_ device: AudioObjectID, format: AVAudioFormat, pat
     try state.finish()
 }
 
+private struct TapMicrophone {
+    let id: AudioObjectID
+    let uid: String
+    let transport: UInt32
+    let channels: Int
+}
+
+private func tapMicrophone(_ devices: [TapMicrophone], preferred: AudioObjectID?) -> TapMicrophone? {
+    let usable = devices.filter { (1...2).contains($0.channels) && !$0.uid.isEmpty }
+    let builtIn = usable.filter { $0.transport == kAudioDeviceTransportTypeBuiltIn }
+    if let internalMic = builtIn.first(where: { $0.id == preferred }) ?? builtIn.first {
+        return internalMic
+    }
+    let external: Set<UInt32> = [
+        kAudioDeviceTransportTypeUSB, kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE,
+        kAudioDeviceTransportTypeThunderbolt, kAudioDeviceTransportTypePCI, kAudioDeviceTransportTypeFireWire,
+    ]
+    return usable.first { $0.id == preferred && external.contains($0.transport) }
+}
+
 @available(macOS 14.2, *)
 private func recordZoomTap(path: String, rate: UInt32) throws {
     let system = AudioObjectID(kAudioObjectSystemObject)
     let devices = try getObjectIDs(system, kAudioHardwarePropertyDevices)
     // 이어폰의 마이크가 분리되어도 같은 입력 클록을 유지한다.
-    guard let mic = devices.first(where: {
-        getUInt32Property($0, kAudioDevicePropertyTransportType) == kAudioDeviceTransportTypeBuiltIn
-            && getInputChannelCount($0) == 1
-    }) else { throw CaptureProblem.microphone }
+    let inputs = devices.compactMap { id -> TapMicrophone? in
+        guard getUInt32Property(id, kAudioDevicePropertyDeviceIsAlive) == 1,
+              let channels = getInputChannelCount(id), channels > 0,
+              let transport = getUInt32Property(id, kAudioDevicePropertyTransportType) else { return nil }
+        return TapMicrophone(id: id, uid: getStringProperty(id, kAudioDevicePropertyDeviceUID),
+                             transport: transport, channels: channels)
+    }
+    guard let mic = tapMicrophone(inputs, preferred: getUInt32Property(system, kAudioHardwarePropertyDefaultInputDevice))
+    else { throw CaptureProblem.microphone }
     let access = DispatchSemaphore(value: 0)
     AVCaptureDevice.requestAccess(for: .audio) { _ in access.signal() }
     access.wait()
@@ -801,34 +1031,71 @@ private func recordZoomTap(path: String, rate: UInt32) throws {
     var tap = AudioObjectID(kAudioObjectUnknown)
     try audioCheck(AudioHardwareCreateProcessTap(description, &tap))
     defer { AudioHardwareDestroyProcessTap(tap) }
-    let micUID = getStringProperty(mic, kAudioDevicePropertyDeviceUID)
-    let tapUID = getStringProperty(tap, kAudioTapPropertyUID)
-    guard !micUID.isEmpty, !tapUID.isEmpty else { throw CaptureProblem.layout }
-    let composition: [String: Any] = [
+    let micUID = mic.uid
+    // 같은 폭의 두 소스는 채널 수만으로 구분할 수 없다. 마이크 단독 스트림의
+    // ID를 먼저 확보하고 탭 추가 후 같은 스트림이 남았는지 확인한다.
+    let deadline = ProcessInfo.processInfo.systemUptime + 2
+    let (tapUID, staged) = try settledTapInputLayout(deadline: deadline) {
+        let uid = getStringProperty(tap, kAudioTapPropertyUID)
+        let tapChannels = Int(try streamDescription(tap, kAudioTapPropertyFormat).mChannelsPerFrame)
+        let physical = try inputStreams(mic.id).map(\.width)
+        guard !uid.isEmpty, (1...2).contains(tapChannels), physical.reduce(0, +) == mic.channels
+        else { throw CaptureProblem.aggregateInputs }
+        return (uid, physical + [tapChannels] == [tapChannels] + physical)
+    }
+    var composition: [String: Any] = [
         kAudioAggregateDeviceUIDKey: UUID().uuidString,
         kAudioAggregateDeviceNameKey: "Recap Zoom Input",
         kAudioAggregateDeviceIsPrivateKey: true,
         kAudioAggregateDeviceMainSubDeviceKey: micUID,
         kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: micUID]],
-        kAudioAggregateDeviceTapListKey: [[kAudioSubTapUIDKey: tapUID, kAudioSubTapDriftCompensationKey: true]],
     ]
+    if !staged {
+        composition[kAudioAggregateDeviceTapListKey] = [[kAudioSubTapUIDKey: tapUID, kAudioSubTapDriftCompensationKey: true]]
+    }
     var aggregate = AudioObjectID(kAudioObjectUnknown)
     try audioCheck(AudioHardwareCreateAggregateDevice(composition as CFDictionary, &aggregate))
     defer { AudioHardwareDestroyAggregateDevice(aggregate) }
-    for _ in 0..<50 {
-        if getInputChannelCount(aggregate) == 3 { break }
-        Thread.sleep(forTimeInterval: 0.02)
+    var beforeTap: [TapStream] = []
+    if staged {
+        beforeTap = try settledTapInputLayout(deadline: deadline) {
+            let streams = try inputStreams(aggregate)
+            guard aggregateSourceUIDs(aggregate) == [micUID],
+                  streams.reduce(0, { $0 + $1.width }) == mic.channels
+            else { throw CaptureProblem.aggregateInputs }
+            return streams
+        }
+        var address = AudioObjectPropertyAddress(mSelector: kAudioAggregateDevicePropertyTapList,
+            mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var taps = [tapUID] as CFArray
+        try withUnsafePointer(to: &taps) { pointer in
+            let status = AudioObjectSetPropertyData(aggregate, &address, 0, nil,
+                                                    UInt32(MemoryLayout<CFArray>.size), pointer)
+            if status != noErr { throw CaptureFailure(NSError(domain: NSOSStatusErrorDomain, code: Int(status)), stage: .inputLayout) }
+        }
+        try settledTapInputLayout(deadline: deadline) {
+            let subtaps = try getObjectIDs(aggregate, kAudioAggregateDevicePropertySubTapList)
+            guard subtaps.count == 1 else { throw CaptureProblem.aggregateInputs }
+            if getUInt32Property(subtaps[0], kAudioSubTapPropertyDriftCompensation) != 1 {
+                var drift: UInt32 = 1
+                var setting = AudioObjectPropertyAddress(mSelector: kAudioSubTapPropertyDriftCompensation,
+                    mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+                try audioCheck(AudioObjectSetPropertyData(subtaps[0], &setting, 0, nil,
+                                                          UInt32(MemoryLayout<UInt32>.size), &drift))
+            }
+        }
     }
-    guard getInputChannelCount(aggregate) == 3 else { throw CaptureProblem.layout }
-    let format = try tapInputFormat(aggregate)
-    let route = ZoomTapRoute(tap, description, objects, rate: format.sampleRate)
+    let input = try settledTapInputLayout(deadline: deadline) {
+        try tapInputLayout(aggregate, mic: mic.id, micUID: micUID, tap: tap, tapUID: tapUID, beforeTap: beforeTap)
+    }
+    let route = ZoomTapRoute(tap, description, objects, rate: input.format.sampleRate)
     let control = DispatchQueue(label: "recap.zoom.playback")
     let timer = DispatchSource.makeTimerSource(queue: control)
     timer.schedule(deadline: .now(), repeating: .milliseconds(300))
     timer.setEventHandler { do { try route.refresh() } catch { /* 장치 변경 중에는 다음 주기에 재시도 */ } }
     timer.resume()
     defer { timer.cancel(); control.sync {} }
-    try recordTapDevice(aggregate, format: format, path: path, rate: rate, playback: route.play)
+    try recordTapDevice(aggregate, inputLayout: input, path: path, rate: rate, playback: route.play)
 }
 
 // 회의 창의 명시적 주제 필드만 본다. 창을 열거나 권한을 요청하지 않는다.

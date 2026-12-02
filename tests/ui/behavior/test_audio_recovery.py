@@ -555,6 +555,135 @@ def test_recording_failure_is_persistent_and_late_events_cannot_restart_timer(
             context.close()
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_zoom_input_start_failure_preserves_its_phase_on_replay(
+    browser: Browser, legacy: bool
+) -> None:
+    with audio_recovery_server() as fixture:
+        context = browser.new_context()
+        page = context.new_page()
+        try:
+            page.goto(f"{fixture.url}/app")
+            fault = {
+                **fixture.failure(),
+                "error": "Core Audio에서 마이크와 Zoom 입력 채널을 열 수 없습니다.",
+                "partial_files_preserved": True,
+                "partial_file_names": ["capture.partial.wav"],
+            }
+            if not legacy:
+                fault.update(
+                    phase="startup",
+                    stage="input_layout",
+                    error_domain="RecapCapture",
+                    error_code=6,
+                    exit_code=2,
+                    partial_audio_detected=False,
+                )
+            fixture.recording["last_error"] = fault
+            _send_event(page, "recording_error", fault)
+            alert = page.locator("#recordingFailure")
+            expect(alert).to_be_visible()
+            expect(alert.locator("strong")).to_have_text("녹음을 시작하지 못했습니다")
+            expect(alert.locator("#recordingFailureTime")).to_contain_text("시작 실패 시각")
+            expect(alert.locator("#recordingFailureAdvice")).to_contain_text("사운드 입력 장치")
+            diagnostic = alert.locator("#recordingFailureDiagnostic")
+            if legacy:
+                expect(diagnostic).to_be_hidden()
+            else:
+                expect(diagnostic).to_have_text("입력 형식 · RecapCapture 6 · 종료 2")
+            expect(alert.locator("#recordingFailurePreserved")).to_contain_text(
+                "재생할 수 있는 음성은 확인되지 않았습니다"
+            )
+            assert "저장 공간" not in alert.inner_text()
+            alert.get_by_text("준비 중 생성된 파일", exact=True).click()
+            expect(alert.locator("li")).to_have_text(["capture.partial.wav"])
+            _send_event(page, "recording_error", fault)
+            expect(alert.locator("li")).to_be_visible()
+            page.reload()
+            expect(alert.locator("strong")).to_have_text("녹음을 시작하지 못했습니다")
+            if not legacy:
+                expect(diagnostic).to_have_text("입력 형식 · RecapCapture 6 · 종료 2")
+            with page.expect_response("**/api/recording/error/acknowledge"):
+                alert.get_by_role("button", name="녹음 오류 닫기").click()
+            page.reload()
+            expect(alert).to_be_hidden()
+            _send_event(page, "recording_error", fault)
+            expect(alert).to_be_hidden()
+            # 다음 녹음의 실제 저장 오류에는 파일 보존 및 저장 위치 안내를 다시 표시한다.
+            _control(page, "record-start")
+            expect(page.locator("#recordingOverlay")).to_have_class("recording-overlay visible")
+            storage = {**fixture.failure(), "phase": "capture", "stage": "wav_write"}
+            _send_event(page, "recording_error", storage)
+            expect(alert.locator("strong")).to_have_text("오류로 녹음이 중단됐습니다")
+            expect(diagnostic).to_have_text("WAV 쓰기")
+            expect(alert.locator("#recordingFailureAdvice")).to_contain_text(
+                "저장 공간과 폴더 접근 권한"
+            )
+            expect(alert.locator("#recordingFailurePreserved")).to_contain_text(
+                "부분 녹음 파일을 보존했습니다"
+            )
+        finally:
+            context.close()
+
+
+def test_manual_start_error_has_one_notice_for_http_and_ws(browser: Browser) -> None:
+    with audio_recovery_server() as fixture:
+        page = browser.new_page()
+        try:
+            fault = {
+                **fixture.failure(),
+                "error": "사용 가능한 입력을 열 수 없습니다.",
+                "phase": "startup",
+                "stage": "input_layout",
+                "error_domain": "RecapCapture",
+                "error_code": 6,
+                "exit_code": 2,
+            }
+            endpoint = "**/api/recording/start"
+            page.route(
+                endpoint,
+                lambda route: route.fulfill(
+                    status=500, json={"detail": fault["error"], "recording_error": fault}
+                ),
+            )
+            page.goto(f"{fixture.url}/app")
+            button = page.get_by_role("main").get_by_role("button", name="녹음 시작", exact=True)
+            button.click()
+            alert = page.locator("#recordingFailure")
+            expect(alert).to_be_visible()
+            expect(alert.locator("#recordingFailureDiagnostic")).to_have_text(
+                "입력 형식 · RecapCapture 6 · 종료 2"
+            )
+            expect(page.locator("#homeStatusMessage")).to_be_empty()
+            alert.locator("summary").click()
+            _send_event(page, "recording_error", fault)
+            expect(alert.locator("li").first).to_be_visible()
+            expect(page.locator("#homeStatusMessage")).to_be_empty()
+            alert.get_by_role("button", name="녹음 오류 닫기").click()
+            page.unroute(endpoint)
+            page.route(
+                endpoint,
+                lambda route: route.fulfill(status=500, json={"detail": "합성 일반 오류"}),
+            )
+            button.click()
+            expect(page.locator("#homeStatusMessage")).to_contain_text("합성 일반 오류")
+            expect(alert).to_be_hidden()
+            redacted = {
+                **fault,
+                "occurred_at": "2026-12-03T11:00:00Z",
+                "stage": "/private/input",
+                "error_domain": "/private/device-name",
+                "error_code": None,
+                "exit_code": None,
+            }
+            _send_event(page, "recording_error", redacted)
+            expect(alert).to_be_visible()
+            expect(alert.locator("#recordingFailureDiagnostic")).to_be_hidden()
+            assert "/private/" not in alert.inner_text()
+        finally:
+            page.close()
+
+
 def test_dismissing_a_recording_failure_acknowledges_only_that_incident(browser: Browser) -> None:
     """닫기는 동일 오류의 재조회·다른 창·재진입에 적용하고 새 오류는 즉시 알린다."""
     with audio_recovery_server() as fixture:

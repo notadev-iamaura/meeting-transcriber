@@ -267,7 +267,7 @@
                         if (dz) dz.focus();
                     }
                 } else if (action === "record") {
-                    App.apiRequest("/recording/start", { method: "POST" }).catch(function (err) {
+                    App.startRecording().catch(function (err) {
                         errorBanner.show("녹음 시작 실패: " + (err.message || "오디오 입력 상태를 확인해 주세요."));
                     });
                 } else if (action === "go-reindex") {

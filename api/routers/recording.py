@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel
 
 from api.dependencies import get_recorder as _get_recorder
@@ -21,6 +21,13 @@ class RecordingErrorResponse(BaseModel):
     meeting_id: str | None = None
     code: str
     error: str
+    phase: str | None = None
+    stage: str | None = None
+    error_domain: str | None = None
+    error_code: int | None = None
+    exit_code: int | None = None
+    last_input_frame_at: str | None = None
+    partial_audio_detected: bool | None = None
     occurred_at: str
     acknowledged: bool = False
     partial_files_preserved: bool
@@ -98,6 +105,12 @@ class RecordingStartRequest(BaseModel):
     meeting_id: str | None = None
 
 
+def _cancel_zoom_start_retry(request: Request) -> None:
+    detector = getattr(request.app.state, "zoom_detector", None)
+    if detector is not None:
+        detector.cancel_recording_retry()
+
+
 @router.get("/recording/status", response_model=RecordingStatusResponse)
 async def get_recording_status(
     request: Request,
@@ -129,6 +142,7 @@ async def acknowledge_recording_error(
 @router.post("/recording/start")
 async def start_recording(
     request: Request,
+    response: Response,
     body: RecordingStartRequest | None = None,
 ) -> dict[str, Any]:
     """수동 녹음을 시작한다.
@@ -145,19 +159,32 @@ async def start_recording(
     """
     recorder = _get_recorder(request)
     meeting_id = body.meeting_id if body else None
+    _cancel_zoom_start_retry(request)
 
     try:
-        from steps.recorder import AlreadyRecordingError, AudioDeviceError
+        from steps.recorder import AlreadyRecordingError, AudioDeviceError, CaptureStartError
 
         await recorder.start_recording(meeting_id=meeting_id, observe_manual_zoom_topic=True)
+        if not recorder.is_recording:
+            raise HTTPException(status_code=409, detail="녹음이 활성화되어 있지 않습니다.")
         return {
             "status": "ok",
             "message": "녹음을 시작했습니다.",
             "meeting_id": recorder._meeting_id,
             "device": recorder.current_device_name,
         }
+    except HTTPException:
+        raise
     except AlreadyRecordingError as e:
         raise HTTPException(status_code=409, detail=str(e)) from e
+    except CaptureStartError as e:
+        if e.reported_failure is None:
+            raise HTTPException(status_code=500, detail=str(e)) from e
+        response.status_code = 500
+        return {
+            "detail": str(e),
+            "recording_error": RecordingErrorResponse(**e.reported_failure).model_dump(),
+        }
     except AudioDeviceError as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
     except Exception as e:
@@ -186,6 +213,7 @@ async def stop_recording(
     recorder = _get_recorder(request)
     from steps.recorder import FFmpegRecordError
 
+    _cancel_zoom_start_retry(request)
     try:
         result, outcome = await recorder.stop_recording_with_outcome(
             expected_meeting_id=body.meeting_id if body else None

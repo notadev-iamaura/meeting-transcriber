@@ -565,13 +565,38 @@
                         failureNotice.hidden = true;
                         return;
                     }
+                    var message = detail.error || detail.message;
+                    // 기존 헬퍼에서 입력을 받기 전에만 반환하던 고정 안내.
+                    var legacyInput = !detail.phase && message === "Core Audio에서 마이크와 Zoom 입력 채널을 열 수 없습니다.";
+                    var startup = detail.phase === "startup" || legacyInput;
+                    var storage = detail.stage === "wav_write" || detail.stage === "wav_finalize";
+                    var advice = "오류 내용을 확인한 뒤 새 녹음을 시작해 주세요.";
+                    if (storage || (!startup && !detail.phase)) {
+                        advice = "저장 공간과 폴더 접근 권한을 확인한 뒤 새 녹음을 시작해 주세요.";
+                    } else if (detail.error_domain === "RecapCapture" && detail.error_code === 1) {
+                        advice = "마이크 접근을 허용한 뒤 녹음을 다시 시도해 주세요.";
+                    } else if (legacyInput || detail.stage === "input_layout" || detail.stage === "first_frame_wait") {
+                        advice = "Mac의 사운드 입력 장치를 확인한 뒤 녹음을 다시 시도해 주세요.";
+                    }
+                    App.safeText(document.getElementById("recordingFailureTitle"),
+                        startup ? "녹음을 시작하지 못했습니다" : "오류로 녹음이 중단됐습니다");
                     var failureTime = document.getElementById("recordingFailureTime");
                     failureTime.hidden = !detail.occurred_at;
-                    App.safeText(failureTime, detail.occurred_at ? "중단 시각 " + App.formatDate(detail.occurred_at) : "");
-                    App.safeText(document.getElementById("recordingFailureMessage"), detail.error || detail.message || "녹음 파일을 정상적으로 저장하지 못했습니다.");
-                    App.safeText(document.getElementById("recordingFailurePreserved"), detail.partial_files_preserved
-                        ? "중단 전 부분 파일을 보존했습니다. 불완전할 수 있어 자동 전사하지 않았습니다."
-                        : "저장된 부분 파일은 확인되지 않았습니다. 이번 녹음은 자동 전사하지 않았습니다.");
+                    App.safeText(failureTime, detail.occurred_at
+                        ? (startup ? "시작 실패 시각 " : "중단 시각 ") + App.formatDate(detail.occurred_at) : "");
+                    App.safeText(document.getElementById("recordingFailureMessage"), message ||
+                        (startup ? "녹음 준비를 완료하지 못했습니다." : "녹음을 정상적으로 완료하지 못했습니다."));
+                    var diagnostic = document.getElementById("recordingFailureDiagnostic");
+                    var info = _recordingFailureDiagnostic(detail);
+                    App.safeText(diagnostic, info);
+                    diagnostic.hidden = !info;
+                    var preserved = document.getElementById("recordingFailurePreserved");
+                    preserved.hidden = startup && !detail.partial_files_preserved;
+                    App.safeText(preserved, detail.partial_files_preserved
+                        ? (startup && detail.partial_audio_detected !== true ? "준비 중 생성된 파일에서 재생할 수 있는 음성은 확인되지 않았습니다."
+                            : "부분 녹음 파일을 보존했습니다. 불완전할 수 있어 자동 전사하지 않았습니다.")
+                        : (startup ? "" : "저장된 부분 파일은 확인되지 않았습니다. 이번 녹음은 자동 전사하지 않았습니다."));
+                    App.safeText(document.getElementById("recordingFailureAdvice"), advice);
                     var names = Array.isArray(detail.partial_file_names) ? detail.partial_file_names : [];
                     var list = document.getElementById("recordingFailureFileList");
                     list.textContent = "";
@@ -581,9 +606,37 @@
                         list.appendChild(item);
                     });
                     var files = document.getElementById("recordingFailureFiles");
+                    App.safeText(files.querySelector("summary"),
+                        startup && detail.partial_audio_detected !== true ? "준비 중 생성된 파일" : "보존된 부분 파일");
                     files.open = false;
                     files.hidden = names.length === 0;
                     failureNotice.hidden = false;
+                }
+
+                function _recordingFailureDiagnostic(detail) {
+                    var stages = {
+                        startup: "시작 준비", input_layout: "입력 채널", first_frame_wait: "첫 입력 대기",
+                        helper_prepare: "헬퍼 준비", helper_launch: "헬퍼 시작", input_queue: "입력 대기열",
+                        writer_queue: "저장 대기열", audio_convert: "오디오 변환", wav_write: "WAV 쓰기",
+                        meter_write: "음량 기록", stop_wait: "종료 대기", device_stop: "장치 종료",
+                        wav_finalize: "WAV 마무리", process_exit: "프로세스 종료"
+                    };
+                    var stage = Object.hasOwn(stages, detail.stage) ? stages[detail.stage] : "";
+                    var domain = detail.error_domain;
+                    var known = ["RecapCapture", "NSOSStatusErrorDomain", "NSPOSIXErrorDomain",
+                        "NSCocoaErrorDomain", "AVFoundationErrorDomain", "other"].includes(domain);
+                    if (detail.stage === "input_layout" && domain === "RecapCapture") {
+                        if (detail.error_code === 6) stage = "입력 형식";
+                        if (detail.error_code === 7) stage = "입력 버퍼";
+                    }
+                    var parts = stage ? [stage] : [];
+                    if (known) {
+                        parts.push(domain + (Number.isSafeInteger(detail.error_code) ? " " + detail.error_code : ""));
+                    } else if (Number.isSafeInteger(detail.error_code)) {
+                        parts.push("코드 " + detail.error_code);
+                    }
+                    if (Number.isSafeInteger(detail.exit_code)) parts.push("종료 " + detail.exit_code);
+                    return parts.join(" · ");
                 }
 
                 function _beginRecHUD(detail, mode) {
@@ -697,7 +750,7 @@
                     }
                     _renderRecDuration();
                 });
-                document.addEventListener("ws:recording_error", function (e) {
+                function onRecordingError(e) {
                     var detail = e.detail || {};
                     if (!_currentRecEvent(detail)) {
                         // 시작 이벤트를 놓쳤을 수도 있으므로 현재 녹음의 서버 상태로 확인한다.
@@ -706,6 +759,11 @@
                     }
                     _renderRecordingFailure(detail);
                     loadMeetings();
+                }
+                document.addEventListener("ws:recording_error", onRecordingError);
+                document.addEventListener("recap:recording-start-failed", function (e) {
+                    onRecordingError(e);
+                    e.preventDefault();
                 });
 
                 // Overlay ↔ pill 전환 버튼들
@@ -1362,7 +1420,7 @@
                     if (cta) {
                         cta.addEventListener("click", function () {
                             cta.disabled = true;
-                            App.apiRequest("/recording/start", { method: "POST" }).catch(function (err) {
+                            App.startRecording().catch(function (err) {
                                 errorBanner.show("녹음 시작 실패: " + (err.message || "오디오 입력 상태를 확인해 주세요."));
                             }).finally(function () {
                                 cta.disabled = false;

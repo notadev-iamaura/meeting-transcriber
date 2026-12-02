@@ -546,7 +546,7 @@
         btn.disabled = true;
         btn.textContent = "녹음 시작 중...";
         if (msgEl) msgEl.textContent = "";
-        App.apiRequest("/recording/start", { method: "POST" })
+        App.startRecording()
             .catch(function (err) {
                 if (self._destroyed) return;
                 if (msgEl) {

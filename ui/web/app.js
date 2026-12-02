@@ -195,6 +195,7 @@
             var detail = errorData.detail || getHttpErrorMessage(response.status);
             var err = new Error(detail);
             err.status = response.status;
+            if (endpoint === "/recording/start") err.recordingError = errorData.recording_error;
             throw err;
         }
         // 204 No Content 등 body 가 없는 응답 처리
@@ -875,7 +876,21 @@
         return raw === "UNKNOWN" ? "참석자 ?" : raw;
     }
 
+    async function startRecording() {
+        try {
+            return await apiRequest("/recording/start", { method: "POST" });
+        } catch (err) {
+            var failure = err.recordingError;
+            if (failure && failure.code === "capture_failed" && failure.phase === "startup" && failure.occurred_at) {
+                var event = new CustomEvent("recap:recording-start-failed", { detail: failure, cancelable: true });
+                if (!document.dispatchEvent(event)) return null;
+            }
+            throw err;
+        }
+    }
+
     window.MeetingApp = {
+        startRecording: startRecording,
         // 상수
         API_BASE: API_BASE,
         STATUS_LABELS: STATUS_LABELS,

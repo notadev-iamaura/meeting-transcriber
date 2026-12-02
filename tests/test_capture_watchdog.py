@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 
 from config import AppConfig, PathsConfig, RecordingConfig
-from steps.recorder import AudioRecorder, FFmpegRecordError, RecordingState
+from steps.recorder import AudioRecorder, CaptureStartError, FFmpegRecordError, RecordingState
 
 _CAPTURE = """
 import pathlib, select, sys, time, wave
@@ -88,6 +88,173 @@ def _recorder(tmp_path: Path) -> AudioRecorder:
             recording=RecordingConfig(capture_stall_timeout_seconds=1),
         )
     )
+
+
+_START_FAILURE = """
+import json, os, pathlib, sys, time, wave
+path, stage, domain, code, mode = sys.argv[1:]
+if mode in ('header', 'pcm'):
+    with wave.open(path, 'wb') as out:
+        out.setparams((2, 2, 16000, 0, 'NONE', ''))
+    if mode == 'pcm':
+        with open(path, 'ab') as out:
+            out.write(b'\\x01\\x00\\x02\\x00' * 32)
+if mode == 'invalid-frame':
+    print('frame:0\\nlavfi.astats.1.RMS_level=-22\\nlavfi.astats.2.RMS_level=-12', flush=True)
+if mode == 'legacy':
+    print('capture-error=permission\\ncapture-error=layout', flush=True)
+else:
+    print('capture-error=coreaudio', flush=True)
+os.close(1)
+time.sleep(0.05)
+if mode != 'legacy':
+    print('raw metadata with /private/device-name', file=sys.stderr)
+    record = dict(stage=stage, error_domain=domain, error_code=int(code))
+    if mode == 'bad-time': record['last_input_frame_ms'] = 'unknown'
+    if mode == 'frame-time': record['last_input_frame_ms'] = 1735689600123
+    print('capture-failure=' + json.dumps(record), file=sys.stderr, flush=True)
+    print('capture-failure={"stage":"wav_finalize","error_domain":"NSCocoaErrorDomain","error_code":1}',
+          file=sys.stderr, flush=True)
+sys.exit(2)
+"""
+
+
+@pytest.mark.parametrize(
+    ("stage", "domain", "code", "mode", "message", "auto", "has_audio"),
+    [
+        ("input_layout", "RecapCapture", 5, "none", "구성이 준비되지", True, False),
+        ("input_layout", "RecapCapture", 6, "header", "입력 형식", False, False),
+        ("input_layout", "RecapCapture", 7, "pcm", "입력 프레임", True, True),
+        ("wav_write", "NSPOSIXErrorDomain", 28, "none", "저장 공간", False, False),
+        ("startup", "NSOSStatusErrorDomain", -50, "invalid-frame", "Core Audio", True, False),
+        ("startup", "", 0, "legacy", "마이크 권한", False, False),
+    ],
+)
+async def test_start_error_reports_first_diagnosis_once_with_actual_pcm(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+    domain: str,
+    code: int,
+    mode: str,
+    message: str,
+    auto: bool,
+    has_audio: bool,
+) -> None:
+    rec = _recorder(tmp_path)
+    old = rec._temp_dir / "same.wav"
+    old.parent.mkdir(parents=True, exist_ok=True)
+    old.write_bytes(b"older recording")
+    command = AsyncMock(
+        side_effect=lambda output, _: [
+            sys.executable,
+            "-c",
+            _START_FAILURE,
+            str(output),
+            stage,
+            domain,
+            str(code),
+            mode,
+        ]
+    )
+    monkeypatch.setattr("steps.recorder.use_zoom_tap", lambda _: True)
+    monkeypatch.setattr(
+        "steps.recorder.ZoomAudioActivityChecker.is_active", AsyncMock(return_value=True)
+    )
+    monkeypatch.setattr("steps.recorder.ZoomAudioActivityChecker.tap_command", command)
+    event, completed, notice = AsyncMock(), AsyncMock(), Mock()
+    monkeypatch.setattr(rec, "_broadcast_event", event)
+    rec.on_recording_complete(completed)
+    rec.on_capture_failure(notice)
+    with pytest.raises(CaptureStartError, match=message) as failed:
+        await rec.start_recording("same", zoom_meeting=auto)
+    command.assert_awaited_once()
+    new = command.await_args.args[0]
+    assert new != old and old.read_bytes() == b"older recording"
+    failure = rec.get_status()["last_error"]
+    assert failed.value.reported_failure == failure
+    assert failure["phase"] == "startup" and failure["stage"] == stage
+    assert failure["error_domain"] == (domain or None)
+    assert failure["error_code"] == (code if domain else None)
+    assert failure["exit_code"] == 2 and failure["last_input_frame_at"] is None
+    assert failure["partial_file_names"] == ([new.name] if mode in ("header", "pcm") else [])
+    assert failure["partial_audio_detected"] is has_audio
+    assert "/private/device-name" not in str(failure)
+    assert rec.state == RecordingState.IDLE and rec._process is None
+    event.assert_awaited_once_with("recording_error", failure)
+    completed.assert_not_awaited()
+    notice.assert_called_once_with()
+
+
+async def test_positive_meters_require_written_pcm_and_leave_dangling_recording_path_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rec = _recorder(tmp_path)
+    rec._temp_dir.mkdir(parents=True, exist_ok=True)
+    target = tmp_path / "missing"
+    old = rec._temp_dir / "same.wav"
+    old.symlink_to(target)
+    child = (
+        "import sys, wave\n"
+        "with wave.open(sys.argv[1], 'wb') as wav: wav.setparams((2, 2, 16000, 0, 'NONE', ''))\n"
+        "print('frame:1\\nlavfi.astats.1.RMS_level=-10\\nlavfi.astats.2.RMS_level=-12',flush=True)\n"
+        "sys.stdin.buffer.read(1)"
+    )
+    command = AsyncMock(side_effect=lambda output, _: [sys.executable, "-c", child, str(output)])
+    monkeypatch.setattr("steps.recorder.use_zoom_tap", lambda _: True)
+    monkeypatch.setattr("steps.recorder.ZoomAudioActivityChecker.tap_command", command)
+    event = AsyncMock()
+    monkeypatch.setattr(rec, "_broadcast_event", event)
+    with pytest.raises(CaptureStartError, match="첫 오디오 프레임"):
+        await rec.start_recording("same", zoom_meeting=True)
+    new = command.await_args.args[0]
+    assert old.is_symlink() and not target.exists() and new.name != old.name and new.is_file()
+    failure = rec.get_status()["last_error"]
+    assert failure["phase"] == "startup" and failure["stage"] == "wav_write"
+    assert failure["partial_files_preserved"] and not failure["partial_audio_detected"]
+    assert not rec.is_recording and rec._process is None
+    event.assert_awaited_once_with("recording_error", failure)
+
+
+@pytest.mark.parametrize(
+    ("code", "mode", "can_defer"),
+    [
+        (5, "none", True),
+        (5, "header", False),
+        (5, "bad-time", False),
+        (5, "frame-time", False),
+        (6, "none", False),
+    ],
+)
+async def test_only_unstarted_unwritten_zoom_input_failure_can_defer_its_notice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int, mode: str, can_defer: bool
+) -> None:
+    rec = _recorder(tmp_path)
+    monkeypatch.setattr("steps.recorder.use_zoom_tap", lambda _: True)
+    command = AsyncMock(
+        side_effect=lambda output, _: [
+            sys.executable,
+            "-c",
+            _START_FAILURE,
+            str(output),
+            "input_layout",
+            "RecapCapture",
+            str(code),
+            mode,
+        ]
+    )
+    monkeypatch.setattr("steps.recorder.ZoomAudioActivityChecker.tap_command", command)
+    event = AsyncMock()
+    monkeypatch.setattr(rec, "_broadcast_event", event)
+    with pytest.raises(CaptureStartError) as failed:
+        await rec.start_recording("first", zoom_meeting=True, defer_transient_zoom_error=True)
+    assert (failed.value.deferred_failure is not None) == can_defer
+    assert event.await_count == (0 if can_defer else 1)
+    for _ in range(2):
+        await rec.report_deferred_start_failure(failed.value)
+    event.assert_awaited_once()
+    assert event.await_args.args == ("recording_error", rec.get_status()["last_error"])
+    assert rec.get_status()["last_error"]["error_code"] == code
 
 
 async def _wait_idle(recorder: AudioRecorder) -> None:

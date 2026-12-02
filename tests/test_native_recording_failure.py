@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import select
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -30,6 +31,15 @@ def capture_failure_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
     assert entrypoint in source
     declarations = source.split(entrypoint)[0]
     harness = r"""
+if CommandLine.arguments[1] == "--input-layout-test" {
+    do {
+        try runInputLayoutFixture(CommandLine.arguments[2], output: CommandLine.arguments[3])
+        exit(0)
+    } catch {
+        reportCaptureFailure(error)
+        exit(2)
+    }
+}
 if CommandLine.arguments[1] == "--route-test" {
     let speaker = ListeningDevice(id: 4, headphones: false, builtIn: true)
     let usb = ListeningDevice(id: 9, headphones: true, builtIn: false)
@@ -39,13 +49,12 @@ if CommandLine.arguments[1] == "--route-test" {
     precondition(isZoomProcess(bundleID: "us.zoom.xos", path: ""))
     precondition(!isZoomProcess(bundleID: "org.example.notzoom", path: "/tmp/zoom-test"))
     // 실제 채널 복사 함수가 마이크와 좌우 상대 신호를 순서대로 전달하는지 확인한다.
-    let layout = AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | 3)!
-    let format = AVAudioFormat(standardFormatWithSampleRate: 48000, channelLayout: layout)
+    let layout = try TapInputLayout(micChannels: 1, tapChannels: 2, streams: [fixturePCM(3)])
     var samples: [Float] = [1.0, 0.25, -0.25, 0.5, 0.125, -0.125]
     try samples.withUnsafeMutableBytes { bytes in
         var input = AudioBufferList(mNumberBuffers: 1, mBuffers: AudioBuffer(
             mNumberChannels: 3, mDataByteSize: UInt32(bytes.count), mData: bytes.baseAddress))
-        let frame = try copyTapFrame(&input, format: format)!
+        let frame = try copyTapFrame(&input, layout: layout)!
         precondition(frame.frameLength == 2)
         let values = frame.floatChannelData!
         precondition(values[0][0] == 1 && values[1][0] == 0.25 && values[2][1] == -0.125)
@@ -108,7 +117,8 @@ exit(2)
 """
     directory = tmp_path_factory.mktemp("native-capture-failure")
     test_source = directory / "capture_failure.swift"
-    test_source.write_text(declarations + harness)
+    layout_fixture = Path(__file__).parent / "native" / "zoom_input_layout_fixture.swift"
+    test_source.write_text(declarations + layout_fixture.read_text() + harness)
     binary = directory / "capture_failure"
     result = subprocess.run(
         [
@@ -130,6 +140,84 @@ exit(2)
 def test_native_usb_route_and_tap_channels(capture_failure_binary: Path) -> None:
     """가상 출력이 기본일 때도 이어폰의 연결·분리와 세 입력의 순서를 확인한다."""
     subprocess.run([str(capture_failure_binary), "--route-test"], check=True, timeout=5)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "stereo-mic",
+        "stereo-tap-first",
+        "mono-mic-last",
+        "float-four",
+        "s16",
+        "s24",
+        "s24-low",
+        "s24-high",
+        "s32",
+        "f32",
+        "f64",
+        "silence",
+        "warmup",
+        "settles",
+        "microphone-selection",
+    ],
+)
+def test_native_capture_preserves_mic_and_tap_channels(
+    capture_failure_binary: Path, tmp_path: Path, case: str
+) -> None:
+    """원시 PCM을 HAL 버퍼와 같은 형태로 전달해 마이크·탭 채널 구분과 WAV 저장을 검사한다."""
+    wav = tmp_path / "two-tracks.wav"
+    subprocess.run(
+        [str(capture_failure_binary), "--input-layout-test", case, str(wav)], check=True, timeout=5
+    )
+    if case in {"stereo-mic", "stereo-tap-first", "float-four"}:
+        with wave.open(str(wav)) as recording:
+            assert recording.getparams()[:4] == (2, 2, 48000, 2)
+            expected = (
+                (12288, 4096, -12288, -8192)
+                if case != "float-four"
+                else (8192, 4096, -8192, -4096)
+            )
+            assert struct.unpack("<4h", recording.readframes(2)) == expected
+
+
+@pytest.mark.parametrize(
+    ("case", "detail"),
+    [
+        ("wrong-channel-count", "aggregate_inputs"),
+        ("unidentified-streams", "aggregate_inputs"),
+        ("conflicting-rates", "stream_format"),
+        ("compressed", "stream_format"),
+        ("mismatched-frame-count", "input_buffers"),
+        ("mixed-format-interleaved", "input_buffers"),
+        ("partly-empty", "input_buffers"),
+        ("warmup-timeout", "input_buffers"),
+        ("missing-after-start", "input_buffers"),
+        ("empty-timeout", "input_buffers"),
+        ("never-ready", "stream_format"),
+        ("deadline", "aggregate_inputs"),
+    ],
+)
+def test_native_capture_rejects_ambiguous_frames(
+    capture_failure_binary: Path, tmp_path: Path, case: str, detail: str
+) -> None:
+    """채널을 구별할 수 없거나 프레임 수가 다르면 정상 음성으로 저장하지 않는다."""
+    wav = tmp_path / "failed.wav"
+    result = subprocess.run(
+        [str(capture_failure_binary), "--input-layout-test", case, str(wav)],
+        capture_output=True,
+        timeout=5,
+    )
+    assert result.returncode == 2 and result.stdout == f"capture-error={detail}\n".encode()
+    diagnostic = json.loads(result.stderr.removeprefix(b"capture-failure="))
+    assert diagnostic["error_domain"] == "RecapCapture"
+    assert (
+        diagnostic["error_code"]
+        == {"aggregate_inputs": 5, "stream_format": 6, "input_buffers": 7}[detail]
+    )
+    if case in {"never-ready", "deadline"}:
+        assert diagnostic["stage"] == "input_layout"
+    assert not wav.exists()
 
 
 @pytest.mark.parametrize(

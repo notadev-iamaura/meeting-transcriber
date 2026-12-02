@@ -240,6 +240,26 @@ def test_status_preserves_safe_failure_and_late_stop_does_not_claim_discard(
         assert client.get("/api/recording/status").json()["last_error"] == failure
 
 
+def test_status_returns_startup_diagnostics_without_raw_device_details(tmp_path: Path) -> None:
+    recorder = AudioRecorder(config=AppConfig(paths=PathsConfig(base_dir=str(tmp_path))))
+    failure = recorder._remember_recording_error("meeting_start", [])
+    diagnosis = {
+        "phase": "startup",
+        "stage": "input_layout",
+        "error_domain": "RecapCapture",
+        "error_code": 3,
+        "exit_code": 2,
+        "last_input_frame_at": None,
+        "partial_audio_detected": False,
+    }
+    recorder._last_recording_error = {**failure, **diagnosis, "stderr": str(tmp_path)}
+    with TestClient(_api(recorder)) as client:
+        result = client.get("/api/recording/status")
+    assert result.status_code == 200
+    assert result.json()["last_error"] == {**failure, **diagnosis}
+    assert str(tmp_path) not in result.text
+
+
 def test_capture_error_http_response_does_not_expose_internal_path(tmp_path: Path) -> None:
     """예외에 경로나 시스템 오류가 있어도 API 오류 본문에는 사용자 안내만 반환한다."""
     recorder = AudioRecorder(config=AppConfig(paths=PathsConfig(base_dir=str(tmp_path))))

@@ -61,6 +61,7 @@
             var detail = errorData.detail || getHttpErrorMessage(response.status);
             var err = new Error(detail);
             err.status = response.status;
+            if (endpoint === "/recording/start") err.recordingError = errorData.recording_error;
             throw err;
         }
         if (response.status === 204 || response.headers.get("content-length") === "0") {
