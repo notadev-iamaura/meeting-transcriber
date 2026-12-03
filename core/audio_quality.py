@@ -43,7 +43,7 @@ _NORMALIZED_SAMPLE_RATE = 16_000
 _DEFAULT_DECODE_TIMEOUT_BASE_SECONDS = 60.0
 _DEFAULT_DECODE_TIMEOUT_FACTOR = 0.25
 _DEFAULT_DECODE_TIMEOUT_CAP_SECONDS = 900.0
-_AUDIO_QUALITY_ALGORITHM_VERSION = "s16-16khz-effective-duration-v3"
+_AUDIO_QUALITY_ALGORITHM_VERSION = "s16-16khz-effective-duration-v4"
 _ACCEPT_CACHE_MAX_ENTRIES = 128
 
 AudioFileIdentity: TypeAlias = tuple[int, int, int, int, int]
@@ -246,6 +246,11 @@ def validate_audio_quality(
                 failure_kind=AudioFailureKind.INFRA_UNAVAILABLE,
             ),
         )
+
+    # 일부 ffmpeg는 짧은 MP3의 마지막 프레임에 디코더 패딩을 남긴다.
+    # 경계에서만 독립 디코더가 보고한 재생 샘플 수를 추가 상한으로 쓴다.
+    if audio_path.suffix.lower() == ".mp3" and min_duration_s <= duration_s < min_duration_s + 1:
+        duration_s = _mp3_playback_limit(audio_path, duration_s)
 
     if duration_s < min_duration_s:
         return _policy_reject_result(
@@ -711,6 +716,19 @@ def _classify_process_failure(
     ):
         return AudioFailureKind.MEDIA_INVALID
     return default
+
+
+def _mp3_playback_limit(path: Path, measured: float) -> float:
+    """MP3의 gapless 길이를 확인할 수 없으면 기존 probe와 전체 디코드 판정을 유지한다."""
+    try:
+        import soundfile as sf
+
+        with sf.SoundFile(str(path)) as stream:
+            if stream.format == "MP3" and stream.frames > 0 and stream.samplerate > 0:
+                return min(measured, stream.frames / stream.samplerate)
+    except (ImportError, OSError, RuntimeError, ValueError):
+        pass
+    return measured
 
 
 def _measure_duration_seconds(audio_path: Path) -> float:

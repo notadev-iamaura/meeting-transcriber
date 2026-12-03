@@ -260,6 +260,34 @@ def test_status_returns_startup_diagnostics_without_raw_device_details(tmp_path:
     assert str(tmp_path) not in result.text
 
 
+def test_status_keeps_recovery_state_channel_and_gap_times(tmp_path: Path, monkeypatch) -> None:
+    recorder = AudioRecorder(config=AppConfig(paths=PathsConfig(base_dir=str(tmp_path))))
+    gaps = [{"start_seconds": 187.25, "end_seconds": 189.75}]
+    failure = recorder._remember_recording_error("older", [])
+    status = {
+        "state": "recovering",
+        "is_recording": True,
+        "quiet_channel": "system",
+        "gaps": gaps,
+        "last_error": {**failure, "gaps": gaps},
+        "last_stop": {
+            "ended_at": "2026-12-03T01:00:00Z",
+            "saved": True,
+            "discarded": False,
+            "reason": "",
+            "files": ["older.wav"],
+            "expected_files": 1,
+            "gaps": gaps,
+        },
+    }
+    monkeypatch.setattr(recorder, "get_status", lambda: status)
+    with TestClient(_api(recorder)) as client:
+        data = client.get("/api/recording/status").json()
+    assert data["state"] == "recovering" and data["is_recording"]
+    assert data["quiet_channel"] == "system"
+    assert data["gaps"] == data["last_stop"]["gaps"] == data["last_error"]["gaps"] == gaps
+
+
 def test_capture_error_http_response_does_not_expose_internal_path(tmp_path: Path) -> None:
     """예외에 경로나 시스템 오류가 있어도 API 오류 본문에는 사용자 안내만 반환한다."""
     recorder = AudioRecorder(config=AppConfig(paths=PathsConfig(base_dir=str(tmp_path))))

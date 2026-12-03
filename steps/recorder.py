@@ -25,8 +25,8 @@ import shutil
 import time
 import uuid
 import wave
-from collections.abc import Callable, Coroutine
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Coroutine
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -36,9 +36,11 @@ from config import AppConfig, get_config
 from core.coreaudio_helper import get_aggregate_device_names
 from core.quarantine import QuarantineError
 from core.recording_channels import RECORDING_TRACK_COMMENT, has_sustained_recording_signal
+from core.recording_recovery import merge_recording_parts, recording_part_seconds
 from core.zoom_topic import ZoomTopicObservation, save_recording_topic
 from security.audio_retention import preserve_short_recording
 from steps.zoom_activity import ZoomActivityError, ZoomAudioActivityChecker, use_zoom_tap
+from steps.zoom_capture_session import ChannelActivity, ZoomCaptureSession
 
 logger = logging.getLogger(__name__)
 
@@ -193,6 +195,7 @@ class RecordingResult:
     file_paths: dict[str, Path] | None = None  # 멀티트랙: {"system": Path, "mic": Path}
     is_multitrack: bool = False
     short_recording: bool = False
+    gaps: list[dict[str, float]] = field(default_factory=list)
 
 
 @dataclass
@@ -293,6 +296,14 @@ class AudioRecorder:
         self._current_device: AudioDevice | None = None
         self._meeting_id: str | None = None
         self._zoom_topic: ZoomTopicObservation | None = None
+        self._zoom_capture: ZoomCaptureSession | None = None
+        self._zoom_recovery_check: Callable[[ZoomTopicObservation], Awaitable[bool]] | None = None
+        self._auto_zoom = False
+        self._recovering = False
+        self._interrupted_failure: dict[str, Any] | None = None
+        self._resume_cancelled = False
+        self._first_frame_at: float | None = None
+        self._channel_activity = ChannelActivity()
         self._manual_zoom_topic_task: asyncio.Task[None] | None = None
         self._max_duration_task: asyncio.Task[None] | None = None
         self._duration_broadcast_task: asyncio.Task[None] | None = None
@@ -381,6 +392,20 @@ class AudioRecorder:
         """자동 시작에 성공한 녹음에서만 현재 회의의 주제를 관측한다."""
         if self.is_recording:
             self._zoom_topic = observation
+
+    def on_zoom_recovery_check(
+        self, check: Callable[[ZoomTopicObservation], Awaitable[bool]]
+    ) -> None:
+        """같은 자동 회의에서 녹음 재개가 허용되는지 확인하는 함수를 연결한다."""
+        self._zoom_recovery_check = check
+
+    def cancel_capture_resume(self, expected_meeting_id: str | None = None) -> None:
+        """잠금을 기다리는 정지 요청도 다음 구간의 시작을 막을 수 있게 한다."""
+        if expected_meeting_id and expected_meeting_id != self._meeting_id:
+            return
+        self._resume_cancelled = True
+        if self._recovering:
+            self._first_audio_levels.set()
 
     def _save_zoom_topic(self, source: Path, destination: Path) -> None:
         """감시 폴더로 녹음을 이동하기 전에 동일 원본의 회의명을 기록한다."""
@@ -740,6 +765,8 @@ class AudioRecorder:
             if meeting_id is None:
                 meeting_id = datetime.now().strftime("meeting_%Y%m%d_%H%M%S")
             self._meeting_id = meeting_id
+            self._auto_zoom = zoom_meeting
+            self._resume_cancelled = False
             try:
                 self._temp_dir.mkdir(parents=True, exist_ok=True)
                 capture_id = meeting_id
@@ -748,7 +775,12 @@ class AudioRecorder:
                     for folder in (self._temp_dir, self._audio_input_dir)
                     for suffix in ("", "_mic", "_system")
                 )
-                if any(path.is_symlink() or path.exists() for path in paths):
+                manifest = self._temp_dir / f"{meeting_id}.parts.json"
+                if (
+                    manifest.exists()
+                    or manifest.is_symlink()
+                    or any(path.is_symlink() or path.exists() for path in paths)
+                ):
                     capture_id = f"{meeting_id}_{uuid.uuid4().hex}"
                 # 멀티트랙 vs 싱글트랙 분기
                 if self._multi_track:
@@ -826,6 +858,7 @@ class AudioRecorder:
                         phase="startup",
                         stage=exc.stage if isinstance(exc, CaptureStartError) else "startup",
                     )
+                    self._record_zoom_failure(failure)
                     if (
                         retry_failure is None
                         and defer_transient_zoom_error
@@ -962,6 +995,8 @@ class AudioRecorder:
 
     def _partial_recording_files(self) -> list[Path]:
         """현재 녹음의 임시 파일 경로를 정리 전에 복사한다."""
+        if self._zoom_capture is not None:
+            return [part.path for part in self._zoom_capture.parts]
         return list(self._current_files.values()) or (
             [self._current_file] if self._current_file is not None else []
         )
@@ -1040,6 +1075,7 @@ class AudioRecorder:
             "exit_code": exit_code if type(exit_code) is int else None,
             "last_input_frame_at": frame_at,
             "partial_audio_detected": has_audio if phase == "startup" else None,
+            "gaps": list(self._zoom_capture.gaps) if self._zoom_capture else [],
         }
 
     def _set_recording_error(self, failure: dict[str, Any]) -> None:
@@ -1072,15 +1108,118 @@ class AudioRecorder:
                 if reason is None:
                     continue
                 logger.error(f"녹음 도중 캡처 실패: {reason}")
+                if await self._resume_zoom_capture():
+                    continue
                 self._state = RecordingState.STOPPING
                 self._capture_watchdog_task = None
                 # 정지 요청과 같은 상태 lock을 유지한 채 취소에도 정리를 완료한다.
                 await self._await_critical_cleanup(self._abort_capture_locked(_from_guard=False))
                 return
 
+    def _record_zoom_failure(self, failure: dict[str, Any]) -> None:
+        if self._zoom_capture is not None:
+            try:
+                self._zoom_capture.record_failure(failure)
+            except (OSError, ValueError):
+                logger.warning("녹음 중단 기록을 갱신하지 못했습니다. 원본은 보존합니다.")
+
+    async def _same_zoom_session(self, session: ZoomTopicObservation) -> bool:
+        if (
+            self._resume_cancelled
+            or self._cleanup_in_progress
+            or self._zoom_recovery_check is None
+        ):
+            return False
+        allowed = await asyncio.wait_for(self._zoom_recovery_check(session), timeout=6)
+        return allowed and not self._resume_cancelled and not self._cleanup_in_progress
+
+    def _may_restart_helper(self) -> bool:
+        failure = self._native_capture_failure
+        if failure is None:
+            return self._capture_start_error is None
+        if failure.stage not in {"input_layout", "input_queue", "audio_convert", "writer_queue"}:
+            return False
+        if failure.error_domain == "RecapCapture":
+            return failure.error_code in {3, 4, 5, 7}
+        return (
+            failure.error_domain == "NSOSStatusErrorDomain"
+            and failure.error_code != int.from_bytes(b"perm", "big")
+        )
+
+    async def _resume_zoom_capture(self) -> bool:
+        """같은 자동 회의에서만 새 파일을 열고 첫 프레임 이후 소유권을 다시 확인한다."""
+        recording, session, proc = self._zoom_capture, self._zoom_topic, self._process
+        if (
+            not self._auto_zoom
+            or not recording
+            or session is None
+            or not proc
+            or self._zoom_recovery_check is None
+            or self._resume_cancelled
+            or len(recording.parts) >= 3
+        ):
+            return False
+        try:
+            stalled = proc.returncode is None
+            if stalled:
+                # 정지 가능한 헬퍼에는 헤더 마감을 요청한다. 무음 프레임은 이 경로에 오지 않는다.
+                with contextlib.suppress(FFmpegRecordError):
+                    await self._terminate_one_ffmpeg(proc, "interrupted")
+            if proc.returncode is None:
+                return False
+            await self._log_native_capture_failure()
+            if not self._may_restart_helper():
+                return False
+            self._recovering = True
+            self._interrupted_failure = self._recording_error_details(
+                self._meeting_id,
+                self._partial_recording_files(),
+                stage="frame_stall" if stalled else "process_exit",
+            )
+            recording.record_failure(self._interrupted_failure)
+            self._process = None
+            await self._release_capture_pipes()
+            self._audio_levels = None
+            await self._broadcast_event("recording_duration", self._live_status())
+            if not await self._same_zoom_session(session):
+                return False
+            output = recording.prepare_next()
+            await self._open_zoom_capture(output)
+            if not await self._same_zoom_session(session):
+                return False
+            if (
+                self._capture_failure_reason()
+                or self._native_capture_failure
+                or self._capture_meter_closed
+            ):
+                return False
+            assert self._first_frame_at is not None
+            recording.confirm(self._first_frame_at)
+            self._recovering = False
+            self._interrupted_failure = None
+            await self._broadcast_event("recording_duration", self._live_status())
+            logger.info("같은 Zoom 회의의 녹음을 새 구간에서 재개했습니다.")
+            return True
+        except Exception as exc:
+            logger.warning("Zoom 녹음을 재개하지 못했습니다 (%s).", type(exc).__name__)
+            return False
+
     async def _abort_capture_locked(self, *, _from_guard: bool) -> None:
         """실패를 먼저 알리고 남은 프로세스도 q로 마감하되 모든 원본을 보존한다."""
-        failure = self._remember_recording_error(self._meeting_id, self._partial_recording_files())
+        failure = self._recording_error_details(self._meeting_id, self._partial_recording_files())
+        self._record_zoom_failure(failure)
+        if self._interrupted_failure is not None:
+            failure["error"] = f"자동으로 녹음을 재개하지 못했습니다. {failure['error']}"
+            for key in (
+                "stage",
+                "error_domain",
+                "error_code",
+                "exit_code",
+                "last_input_frame_at",
+                "occurred_at",
+            ):
+                failure[key] = self._interrupted_failure[key]
+        self._set_recording_error(failure)
         try:
             await self._cancel_background_tasks(_from_guard=_from_guard)
             # 종료 대기가 길어져도 오류와 타이머 정지는 즉시 알린다.
@@ -1113,6 +1252,7 @@ class AudioRecorder:
         }
         frame: dict[str, float] = {}
         valid_frame = not require_frame
+        frame_number = 0
         try:
             while line := await stream.readline():
                 key, _, value = line.strip().partition(b"=")
@@ -1124,9 +1264,8 @@ class AudioRecorder:
                 if key.startswith(b"frame:"):
                     frame.clear()
                     count = key[6:]
-                    valid_frame = not require_frame or (
-                        len(count) <= 20 and count.isdigit() and int(count) > 0
-                    )
+                    frame_number = int(count) if len(count) <= 10 and count.isdigit() else 0
+                    valid_frame = not require_frame or 0 < frame_number <= 2**32 - 1
                 if not valid_frame or key not in meters:
                     continue
                 try:
@@ -1139,6 +1278,13 @@ class AudioRecorder:
                     self._audio_levels = frame.copy()
                     self._audio_levels_at = time.monotonic()
                     self._last_meter_at = time.time()
+                    if require_frame and self._first_frame_at is None:
+                        self._first_frame_at = (
+                            self._audio_levels_at - frame_number / self._sample_rate
+                        )
+                    self._channel_activity.observe(
+                        self._audio_levels_at, frame["mic_dbfs"], frame["system_dbfs"]
+                    )
                     self._first_audio_levels.set()
         except (ValueError, OSError):
             await self._drain_pipe(stream)
@@ -1255,6 +1401,18 @@ class AudioRecorder:
     async def _start_zoom_capture(self, meeting_id: str) -> None:
         """출력 장치와 독립된 Zoom 탭을 녹음 세션 전체에서 유지한다."""
         output = self._temp_dir / f"{meeting_id}.wav"
+        try:
+            self._zoom_capture = ZoomCaptureSession(output)
+        except (OSError, ValueError) as exc:
+            raise CaptureStartError(
+                "녹음 구간 기록을 만들지 못했습니다. 저장 공간과 폴더 권한을 확인해 주세요.",
+                "wav_write",
+            ) from exc
+        await self._open_zoom_capture(output)
+        assert self._first_frame_at is not None
+        self._zoom_capture.confirm(self._first_frame_at)
+
+    async def _open_zoom_capture(self, output: Path) -> None:
         checker = ZoomAudioActivityChecker(self._config.zoom.process_name)
         try:
             cmd = await checker.tap_command(output, self._sample_rate)
@@ -1264,7 +1422,12 @@ class AudioRecorder:
             ) from exc
         self._current_device = AudioDevice(-1, "마이크 + Zoom (Core Audio Tap)", is_aggregate=True)
         self._current_file = output
-        await self._launch_capture(cmd, True, True, self._recording_config.permission_wait_seconds)
+        timeout = self._recording_config.permission_wait_seconds
+        if self._recovering:
+            if self._resume_cancelled:
+                raise CaptureStartError("녹음 재개를 취소했습니다.", "startup")
+            timeout = min(10, timeout)
+        await self._launch_capture(cmd, True, True, timeout)
 
     async def _launch_capture(
         self, cmd: list[str], split_meter: bool, native_capture: bool, timeout: float = 4.0
@@ -1275,6 +1438,8 @@ class AudioRecorder:
             self._audio_levels = None
             self._capture_start_error = None
             self._capture_meter_closed = False
+            self._first_frame_at = None
+            self._channel_activity = ChannelActivity()
             self._process = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdin=asyncio.subprocess.PIPE,
@@ -1527,6 +1692,11 @@ class AudioRecorder:
         expected_meeting_id: str | None = None,
     ) -> tuple[RecordingResult | None, dict[str, Any] | None]:
         """요청한 녹음만 종료하고 같은 시점에 확정한 저장 결과를 반환한다."""
+        if zoom_session is not None and self._zoom_topic is not zoom_session:
+            return None, None
+        if expected_meeting_id and self._meeting_id and expected_meeting_id != self._meeting_id:
+            return None, None
+        self.cancel_capture_resume(expected_meeting_id)
         async with self._state_lock:
             if zoom_session is not None and self._zoom_topic is not zoom_session:
                 return None, None
@@ -1568,6 +1738,7 @@ class AudioRecorder:
                 "reason": self._stop_reason,
                 "files": [path.name for path in paths],
                 "expected_files": expected_files,
+                "gaps": result.gaps if result else [],
             }
             self._last_stop = outcome
 
@@ -1727,6 +1898,15 @@ class AudioRecorder:
         self._processes.clear()
         self._current_files.clear()
         self._current_devices.clear()
+        if self._zoom_capture is not None:
+            self._zoom_capture.close()
+            self._zoom_capture = None
+        self._recovering = False
+        self._interrupted_failure = None
+        self._auto_zoom = False
+        await self._release_capture_pipes()
+
+    async def _release_capture_pipes(self) -> None:
         # 프로세스 종료로 파이프는 이미 EOF에 도달했거나 곧 도달하므로 drain
         # 태스크는 자연 종료되지만, 남아있는 태스크는 명시적으로 취소하고 기다린다.
         drain_tasks, self._pipe_drain_tasks = self._pipe_drain_tasks, []
@@ -1792,6 +1972,15 @@ class AudioRecorder:
         # 실패 파일은 짧거나 비어 있어도 삭제하지 않고 임시 위치에 보존한다.
         await self._terminate_one_ffmpeg(self._process, "recording")
 
+        if self._zoom_capture is not None and len(self._zoom_capture.parts) > 1:
+            from core.nightly_window import finish_started_write
+
+            return await finish_started_write(
+                asyncio.to_thread(
+                    self._publish_recovered_recording, self._zoom_capture, started_at, ended_at
+                )
+            )
+
         short = self._is_short_recording(duration, [self._current_file])
 
         # 파일 유효성 확인
@@ -1828,6 +2017,46 @@ class AudioRecorder:
             ended_at=ended_at,
             file_size_bytes=file_size,
             short_recording=short,
+        )
+
+    def _publish_recovered_recording(
+        self, recording: ZoomCaptureSession, started_at: str, ended_at: str
+    ) -> RecordingResult:
+        """보존한 원본의 실제 길이로 게시 대상을 정하고 한 회의만 전사에 넘긴다."""
+        captured = sum(
+            recording_part_seconds(part.path) for part in recording.parts if part.confirmed
+        )
+        short = captured < self._min_duration
+        folder = self._config.paths.short_recordings_dir if short else self._audio_input_dir
+        folder.mkdir(parents=True, exist_ok=True)
+        recorded_at = datetime.fromtimestamp(self._start_time or time.time(), UTC)
+        try:
+            merged = merge_recording_parts(
+                recording.manifest,
+                folder / recording.parts[0].path.name,
+                lock=recording.lock,
+                short_recorded_at=recorded_at if short else None,
+                before_publish=None if short else self._save_zoom_topic,
+            )
+        except ValueError as exc:
+            raise FFmpegRecordError(
+                "중단 전후 녹음을 합치지 못했습니다. 구간 원본을 보존했습니다."
+            ) from exc
+        gaps = [{"start_seconds": start, "end_seconds": end} for start, end in merged.gaps]
+        self._stop_reason = "중단 전후 녹음을 합쳤습니다. 녹음이 끊긴 구간에는 음성이 없습니다."
+        if short:
+            self._stop_reason += (
+                f" 실제 녹음은 {self._min_duration:g}초 미만이어서 자동 전사하지 않습니다."
+            )
+        return RecordingResult(
+            file_path=merged.path,
+            duration_seconds=merged.duration_seconds,
+            audio_device=self.current_device_name,
+            started_at=started_at,
+            ended_at=ended_at,
+            file_size_bytes=merged.path.stat().st_size,
+            short_recording=short,
+            gaps=gaps,
         )
 
     async def _terminate_one_ffmpeg(
@@ -1991,20 +2220,25 @@ class AudioRecorder:
             # 정지 중 발견한 캡처 실패의 알림과 파일 정리는 이미 정지 경로에서 끝났다.
             pass
 
+    def _live_status(self) -> dict[str, Any]:
+        levels = None if self._recovering else self._recent_audio_levels()
+        return {
+            "state": "recovering" if self._recovering else self._state.value,
+            "is_recording": self.is_recording,
+            "meeting_id": self._meeting_id,
+            "duration_seconds": round(self.current_duration, 1),
+            "audio_levels": levels,
+            "quiet_channel": self._channel_activity.quiet if levels else None,
+            "gaps": list(self._zoom_capture.gaps) if self._zoom_capture else [],
+        }
+
     async def _duration_broadcast_loop(self) -> None:
         """녹음 시간과 분리 녹음의 최신 채널 음량을 전송한다."""
         try:
             while True:
                 await asyncio.sleep(0.5 if self._split_level_meter else 10)
                 if self._state == RecordingState.RECORDING:
-                    await self._broadcast_event(
-                        "recording_duration",
-                        {
-                            "meeting_id": self._meeting_id,
-                            "duration_seconds": round(self.current_duration, 1),
-                            "audio_levels": self._recent_audio_levels(),
-                        },
-                    )
+                    await self._broadcast_event("recording_duration", self._live_status())
         except asyncio.CancelledError:
             pass
 
@@ -2054,6 +2288,7 @@ class AudioRecorder:
         ffmpeg 프로세스가 고아로 남는 것을 방지하기 위해
         모든 상태에서 프로세스 종료를 확인한다 (STAB: 고아 프로세스 방지).
         """
+        self.cancel_capture_resume()
         async with self._state_lock:
             if self._cleanup_in_progress:
                 return
@@ -2125,15 +2360,11 @@ class AudioRecorder:
             녹음 상태 정보 딕셔너리
         """
         return {
-            "state": self._state.value,
-            "is_recording": self.is_recording,
-            "duration_seconds": round(self.current_duration, 1),
+            **self._live_status(),
             "min_duration_seconds": self._min_duration,
             "has_short_recordings": self._config.paths.short_recordings_dir.is_dir(),
-            "meeting_id": self._meeting_id,
             "device": self._current_device.name if self._current_device else None,
             "last_stop": self._last_stop,
-            "audio_levels": self._recent_audio_levels(),
             "last_error": self._last_recording_error.copy()
             if self._last_recording_error
             else None,

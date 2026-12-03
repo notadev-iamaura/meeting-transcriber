@@ -239,6 +239,10 @@
         // 리소스 모니터는 GlobalResourceBar 가 모든 탭에서 표시하므로 EmptyView 자체에서는 렌더하지 않음.
         var self = this;
         self._destroyed = false;
+        self._recoverySeq = 0;
+        self._refreshRecovery = function () { self._loadRecovery(); };
+        document.addEventListener("ws:recording_error", self._refreshRecovery);
+        document.addEventListener("ws:recording_stopped", self._refreshRecovery);
         self._statsSeq = 0;
         self._folderSeq = 0;
         self._statusTimeouts = [];
@@ -309,6 +313,10 @@
             '    </ul>',
             '  </section>',
             '',
+            '  <section class="home-recovery" id="homeRecovery" aria-label="중단된 녹음 복구" hidden>',
+            '    <div id="homeRecoveryList"></div>',
+            '    <div role="status" id="homeRecoveryStatus"></div>',
+            '  </section>',
             '  <section class="home-actions" aria-label="홈 빠른 작업">',
             '    <button class="home-primary-action home-bulk-action" id="homeActionRecordAgain" type="button" hidden>녹음 시작</button>',
             '    <button class="home-action-btn" id="homeActionOpenFolder" type="button">',
@@ -425,6 +433,61 @@
         });
     };
 
+    EmptyView.prototype._loadRecovery = function () {
+        var self = this;
+        if (self._destroyed || self._recovering) return;
+        var seq = ++self._recoverySeq;
+        App.apiRequest("/recording/recoverable").then(function (items) {
+            if (self._destroyed || seq !== self._recoverySeq || !Array.isArray(items)) return;
+            var section = document.getElementById("homeRecovery");
+            var list = document.getElementById("homeRecoveryList");
+            if (!section || !list) return;
+            var key = JSON.stringify(items);
+            if (self._lastRecovery === key) return;
+            self._lastRecovery = key;
+            list.replaceChildren();
+            items.forEach(function (item) {
+                var row = document.createElement("div");
+                var label = document.createElement("span");
+                label.textContent = item.name + " · 약 " + Math.ceil(item.captured_seconds) +
+                    "초 저장됨 · " + (item.short_recording ? "짧은 녹음 폴더에 저장" : "전사 폴더에 저장");
+                var button = document.createElement("button");
+                button.type = "button";
+                button.className = "home-action-btn";
+                button.textContent = "남은 녹음 복구";
+                button.setAttribute("aria-label", "남은 녹음 복구 " + item.name);
+                button.addEventListener("click", function () { self._recoverRecording(item.id); });
+                row.append(label, button);
+                list.appendChild(row);
+            });
+            section.hidden = !items.length && !document.getElementById("homeRecoveryStatus").textContent;
+        }).catch(function () { /* 일시적인 조회 실패는 다음 갱신에서 재시도한다. */ });
+    };
+
+    EmptyView.prototype._recoverRecording = function (id) {
+        var self = this;
+        if (self._recovering || self._destroyed) return;
+        self._recovering = true;
+        self._recoverySeq++;
+        var status = document.getElementById("homeRecoveryStatus");
+        var buttons = document.querySelectorAll("#homeRecoveryList button");
+        buttons.forEach(function (button) { button.disabled = true; });
+        status.textContent = "저장된 구간을 확인하고 있습니다.";
+        App.apiPost("/recording/recoverable/" + encodeURIComponent(id), {}).then(function (saved) {
+            if (self._destroyed) return;
+            var folder = saved.short_recording ? "짧은 녹음" : "전사";
+            if (saved.short_recording) document.getElementById("homeShortFolder").hidden = false;
+            status.textContent = folder + " 폴더에 " + saved.name + " 파일을 저장했습니다. " +
+                (App.formatRecordingGaps(saved.gaps) || "");
+        }).catch(function (err) {
+            if (!self._destroyed) status.textContent = err.message || "복구 결과를 확인하지 못했습니다.";
+        }).finally(function () {
+            self._recovering = false;
+            buttons.forEach(function (button) { button.disabled = false; });
+            self._loadRecovery();
+        });
+    };
+
     /**
      * 대시보드 통계를 비동기로 로드해 카드에 채운다.
      * 실패 시 placeholder 유지 (사용자에게 차단성 에러를 띄우지 않음).
@@ -435,6 +498,7 @@
         var seq = self._statsSeq + 1;
         self._statsSeq = seq;
         self._loadRecent(seq);
+        self._loadRecovery();
         App.apiRequest("/dashboard/stats")
             .then(function (data) {
                 if (self._destroyed || seq !== self._statsSeq) return;
@@ -614,6 +678,8 @@
             clearTimeout(timeoutId);
         });
         this._statusTimeouts = [];
+        document.removeEventListener("ws:recording_error", this._refreshRecovery);
+        document.removeEventListener("ws:recording_stopped", this._refreshRecovery);
         if (this._dashboardRefreshHandler) {
             document.removeEventListener("recap:dashboard-refresh", this._dashboardRefreshHandler);
             this._dashboardRefreshHandler = null;

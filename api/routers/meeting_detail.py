@@ -34,6 +34,7 @@ from api.dependencies import (
 )
 from api.dependencies import get_pipeline_manager as _get_pipeline_manager
 from api.dependencies import require_unexpired_audio
+from api.routers.recording_recovery import RecordingGap, saved_gaps
 from core.audio_quality import (
     AudioFailureKind,
     AudioQualityStatus,
@@ -1294,6 +1295,7 @@ class MeetingItem(BaseModel):
 
     id: int
     meeting_id: str
+    recording_gaps: list[RecordingGap] = Field(default_factory=list)
     audio_path: str
     status: str
     audio_expired_at: str = ""
@@ -1459,11 +1461,18 @@ async def get_meeting(request: Request, meeting_id: str) -> MeetingItem:
             config,
             job,
         )
-        return _build_meeting_item(
+        item = _build_meeting_item(
             job,
             pipeline_state=pipeline_state,
             status_detail=status_detail,
         )
+        if item.audio_path:
+            try:
+                audio = _require_audio_in_config_base(config, Path(item.audio_path))
+            except (HTTPException, ValueError, OSError):
+                return item
+            item.recording_gaps = await asyncio.to_thread(saved_gaps, audio)
+        return item
     except HTTPException:
         raise
     except Exception as e:

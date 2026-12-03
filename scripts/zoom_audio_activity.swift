@@ -331,6 +331,7 @@ private final class SplitRecording {
     let rate: UInt32
     let mic: Int
     var frames: UInt32 = 0
+    private var lastHeaderFrame: UInt32 = 0
     private let diagnosticLock = NSLock()
     private var firstFailure: CaptureFailure?
     private var lastInputFrameMs: Int64?
@@ -390,11 +391,27 @@ private final class SplitRecording {
         diagnosticLock.withLock { firstFailure?.didReport = true }
     }
 
+    // pwrite는 다음 PCM이 이어질 파일 위치를 바꾸지 않는다. 강제 종료되어도
+    // 일반 재생기는 최근 길이까지 읽을 수 있고, 복구기는 마지막 완전한 프레임까지 읽는다.
+    private func checkpointHeader() throws {
+        try wavHeader(rate: rate, frames: frames).withUnsafeBytes { bytes in
+            var written = 0
+            while written < bytes.count {
+                let count = pwrite(output.fileDescriptor, bytes.baseAddress!.advanced(by: written),
+                                   bytes.count - written, off_t(written))
+                if count < 0 && errno == EINTR { continue }
+                guard count > 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(count == 0 ? EIO : errno)) }
+                written += count
+            }
+        }
+        lastHeaderFrame = frames
+    }
+
     func finish() throws {
         // 실패 전 완전히 기록한 프레임 수로 헤더를 마감한다. 부분 파일은 삭제하지 않는다.
         do {
-            try output.seek(toOffset: 0)
-            try output.write(contentsOf: wavHeader(rate: rate, frames: frames))
+            try checkpointHeader()
+            try output.synchronize()
             try output.close()
         } catch {
             try? output.close()
@@ -430,10 +447,13 @@ private final class SplitRecording {
             try stereo.withUnsafeBytes { samples in
                 try output.write(contentsOf: Data(samples))
             }
+            frames += UInt32(count)
+            if lastHeaderFrame == 0 || frames - lastHeaderFrame >= rate * 5 {
+                try checkpointHeader()
+            }
         } catch {
             throw diagnose(error, stage: .wavWrite)
         }
-        frames += UInt32(count)
         meterCount += count
         if meterCount >= Int(rate / 4) {
             func level(_ power: Double) -> Double {
@@ -485,7 +505,8 @@ private func splitRecord(_ name: String, _ path: String, _ rate: UInt32) throws 
 }
 
 private func recordDevice(_ device: AudioObjectID, mic: Int, path: String, rate: UInt32) throws {
-    let fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, S_IRUSR | S_IWUSR)
+    // 복구기가 녹음 중인 파일을 가져가지 못하게 생성과 동시에 잠근다.
+    let fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_EXLOCK, S_IRUSR | S_IWUSR)
     guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
     let output = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     try output.write(contentsOf: wavHeader(rate: rate, frames: 0))
@@ -924,7 +945,7 @@ private func recordTapDevice(_ device: AudioObjectID, inputLayout: TapInputLayou
     let pcm = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: Double(rate),
                             interleaved: true, channelLayout: layout)
     guard let converter = AVAudioConverter(from: format, to: pcm) else { throw CaptureProblem.layout }
-    let fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, S_IRUSR | S_IWUSR)
+    let fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_EXLOCK, S_IRUSR | S_IWUSR)
     guard fd >= 0 else {
         throw CaptureFailure(NSError(domain: NSPOSIXErrorDomain, code: Int(errno)), stage: .wavWrite)
     }

@@ -212,6 +212,7 @@
                 '  </details>',
                 '</div>',
 
+                '<p class="mic-transcription-notice" id="viewerRecordingGaps" hidden></p>',
                 '<section class="mic-transcription-notice" id="viewerMicTranscription" hidden',
                 '         aria-labelledby="viewerMicTitle" role="status" aria-live="polite">',
                 '  <div class="mic-transcription-copy">',
@@ -332,6 +333,7 @@
                 metaUtterances: document.getElementById("viewerMetaUtterances"),
                 metaTranscription: document.getElementById("viewerMetaTranscription"),
                 transcriptSourceStatus: document.getElementById("viewerTranscriptSourceStatus"),
+                recordingGaps: document.getElementById("viewerRecordingGaps"),
                 micNotice: document.getElementById("viewerMicTranscription"),
                 micTitle: document.getElementById("viewerMicTitle"),
                 micMessage: document.getElementById("viewerMicMessage"),
@@ -1864,6 +1866,10 @@
 
                 els.meetingStatus.className = "viewer-status " + data.status;
                 App.safeText(els.meetingStatus, App.getStatusLabel(data));
+
+                var gaps = App.formatRecordingGaps(data.recording_gaps);
+                els.recordingGaps.hidden = !gaps;
+                els.recordingGaps.textContent = gaps ? gaps + ". 재생 시각을 맞추기 위해 이 구간은 무음으로 저장했습니다." : "";
 
                 var audioLabel = App.getFileName(data.audio_path);
                 if (data.audio_expired_at) {

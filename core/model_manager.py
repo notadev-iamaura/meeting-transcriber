@@ -59,6 +59,21 @@ class NativeCleanupPendingError(RuntimeError):
     """종료되지 않은 native worker 때문에 새 모델 사용을 시작할 수 없는 오류."""
 
 
+def load_embedding_model(model_name: str, device: str) -> Any:
+    """색인과 검색에 같은 임베딩 모델을 로드하고 MPS가 없으면 CPU를 사용한다."""
+    from sentence_transformers import SentenceTransformer
+
+    if device.partition(":")[0] == "mps":
+        import torch
+
+        if not torch.backends.mps.is_available():
+            logger.info("MPS를 사용할 수 없어 임베딩 모델을 CPU에 로드합니다.")
+            device = "cpu"
+    model = SentenceTransformer(model_name, device=device)
+    logger.info("임베딩 모델 로드 완료: %s (device=%s)", model_name, device)
+    return model
+
+
 async def await_native_inference(
     func: Callable[..., T],
     /,

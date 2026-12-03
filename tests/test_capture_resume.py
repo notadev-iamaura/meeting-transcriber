@@ -1,0 +1,217 @@
+"""합성 Zoom 캡처를 중간 종료해 실제 프로세스, 파일, 정지 경합을 검증한다."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import wave
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock
+
+import pytest
+
+from config import AppConfig, PathsConfig
+from core.recording_recovery import _wav_header, load_recording_parts, pending_recording_manifests
+from core.zoom_topic import ZoomTopicObservation
+from steps.recorder import AudioRecorder, FFmpegRecordError
+from steps.zoom_capture_session import ChannelActivity
+
+_HELPER = r"""
+import os, pathlib, select, sys
+target, gate, header, finished, number, mode = sys.argv[1:]
+pcm = bytes([int(number), 1, int(number) + 4, 2]) * 160
+path = pathlib.Path(target)
+path.write_bytes(bytes.fromhex(header) + pcm)
+if mode != "waiting":
+    print("frame:160\nlavfi.astats.1.RMS_level=-20\nlavfi.astats.2.RMS_level=-18", flush=True)
+while True:
+    if pathlib.Path(gate).exists():
+        stage = "wav_write" if mode == "disk" else "input_layout"
+        code = 1 if mode == "permission" else 7
+        print('capture-failure={"stage":"%s","error_domain":"RecapCapture","error_code":%s}' %
+              (stage, code), file=sys.stderr, flush=True)
+        os._exit(2)
+    if select.select([sys.stdin], [], [], .01)[0]:
+        sys.stdin.buffer.read(1)
+        path.write_bytes(bytes.fromhex(finished) + pcm)
+        sys.exit(0)
+"""
+
+
+@pytest.fixture
+async def call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    recorder = AudioRecorder(AppConfig(paths=PathsConfig(base_dir=str(tmp_path))))
+    recorder._min_duration = 0
+    event, complete, verify = AsyncMock(), AsyncMock(), AsyncMock(return_value=True)
+    recorder.on_recording_complete(complete)
+    recorder.on_zoom_recovery_check(verify)
+    monkeypatch.setattr(recorder, "_broadcast_event", event)
+    monkeypatch.setattr("steps.recorder.use_zoom_tap", lambda _: True)
+    modes = {}
+    created = []
+
+    def command(path, rate):
+        number = len(created) + 1
+        created.append(path)
+        return [
+            sys.executable,
+            "-c",
+            _HELPER,
+            str(path),
+            str(tmp_path / f"fail{number}"),
+            _wav_header(rate, 0).hex(),
+            _wav_header(rate, 160).hex(),
+            str(number),
+            modes.get(number, "normal"),
+        ]
+
+    monkeypatch.setattr(
+        "steps.recorder.ZoomAudioActivityChecker.tap_command", AsyncMock(side_effect=command)
+    )
+
+    async def start():
+        await recorder.start_recording("meeting", zoom_meeting=True)
+        recorder.track_zoom_topic(ZoomTopicObservation())
+
+    try:
+        yield SimpleNamespace(
+            rec=recorder,
+            event=event,
+            complete=complete,
+            verify=verify,
+            modes=modes,
+            paths=created,
+            start=start,
+            fail=lambda i: (tmp_path / f"fail{i}").touch(),
+            manifest=recorder._temp_dir / "meeting.parts.json",
+        )
+    finally:
+        await recorder.cleanup()
+
+
+async def _until(condition):
+    async with asyncio.timeout(6):
+        while not condition():
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.parametrize("short", [False, True])
+async def test_resume_preserves_both_channels_and_publishes_one_timeline(call: Any, short: bool):
+    rec = call.rec
+    if short:
+        rec._min_duration = 1
+    await call.start()
+    guard = rec._max_duration_task
+    call.fail(1)
+    await _until(lambda: len(rec.get_status()["gaps"]) == 1)
+    assert rec.is_recording and rec._max_duration_task is guard
+    assert rec.get_status()["meeting_id"] == "meeting" and not rec.get_status()["last_error"]
+    assert call.verify.await_count == 2
+    assert not pending_recording_manifests(rec._temp_dir)
+    result, outcome = await rec.stop_recording_with_outcome()
+    assert result and outcome and result.short_recording == short and outcome["saved"]
+    assert outcome["gaps"] == result.gaps == rec.get_status()["last_stop"]["gaps"]
+    metadata = json.loads(result.file_path.with_suffix(".recovery.json").read_text())
+    assert metadata["gaps"] == result.gaps
+    assert metadata["parts"][0]["failure"]["error_code"] == 7
+    with wave.open(str(result.file_path), "rb") as wav:
+        assert wav.getnchannels() == 2
+        pcm = wav.readframes(wav.getnframes())
+    assert pcm[:640] == bytes([1, 1, 5, 2]) * 160
+    assert pcm[-640:] == bytes([2, 1, 6, 2]) * 160
+    assert len(pcm) > 1280 and not any(pcm[640:-640])
+    events = [entry.args[0] for entry in call.event.await_args_list]
+    assert events.count("recording_started") == events.count("recording_stopped") == 1
+    assert "recording_error" not in events
+    assert call.complete.await_count == int(not short)
+    assert any(entry.args[1].get("state") == "recovering" for entry in call.event.await_args_list)
+
+
+@pytest.mark.parametrize("mode", ["permission", "disk"])
+async def test_permanent_failure_preserves_last_part_and_skips_restart(call: Any, mode: str):
+    call.modes[1] = mode
+    await call.start()
+    call.fail(1)
+    await _until(lambda: not call.rec.is_recording and call.rec._process is None)
+    assert len(call.paths) == 1 and call.paths[0].exists()
+    call.verify.assert_not_awaited()
+    assert call.rec.get_status()["last_error"]["partial_files_preserved"]
+    call.complete.assert_not_awaited()
+
+
+async def test_repeated_interruptions_are_bounded_and_keep_all_sources(call: Any):
+    await call.start()
+    for index in (1, 2):
+        call.fail(index)
+        await _until(lambda count=index: len(call.rec.get_status()["gaps"]) == count)
+    call.fail(3)
+    await _until(lambda: call.rec._zoom_capture is None)
+    assert len(call.paths) == 3 and all(path.is_file() for path in call.paths)
+    assert len(load_recording_parts(call.manifest)) == 3
+    failure = call.rec.get_status()["last_error"]
+    assert len(failure["gaps"]) == 2 and len(failure["partial_file_names"]) == 3
+    assert sum(item.args[0] == "recording_error" for item in call.event.await_args_list) == 1
+    call.complete.assert_not_awaited()
+
+
+@pytest.mark.parametrize("same_before", [True, False])
+async def test_other_meeting_never_enters_the_joined_recording(call: Any, same_before: bool):
+    call.verify.side_effect = [same_before, False]
+    await call.start()
+    call.fail(1)
+    await _until(lambda: call.rec._zoom_capture is None)
+    parts = load_recording_parts(call.manifest)
+    assert [part.confirmed for part in parts] == ([True, False] if same_before else [True])
+    assert all(path.exists() for path in call.paths)
+    assert call.rec.get_status()["last_error"]["error_code"] == 7
+    call.complete.assert_not_awaited()
+
+
+async def test_stop_interrupts_frame_wait_and_never_claims_unverified_segment(call: Any):
+    call.modes[2] = "waiting"
+    await call.start()
+    call.fail(1)
+    await _until(lambda: len(call.paths) == 2 and call.paths[1].exists())
+    assert call.rec.get_status()["state"] == "recovering"
+    assert await call.rec.stop_recording_with_outcome(expected_meeting_id="other") == (None, None)
+    with pytest.raises(FFmpegRecordError):
+        await asyncio.wait_for(call.rec.stop_recording(), 4)
+    assert not call.rec.is_recording and call.rec._process is None
+    assert [part.confirmed for part in load_recording_parts(call.manifest)] == [True, False]
+    call.complete.assert_not_awaited()
+
+
+async def test_failed_join_keeps_originals_and_emits_no_completion(
+    call: Any, monkeypatch: pytest.MonkeyPatch
+):
+    await call.start()
+    call.fail(1)
+    await _until(lambda: bool(call.rec.get_status()["gaps"]))
+
+    def full_disk(*args, **kwargs):
+        raise OSError("no space")
+
+    monkeypatch.setattr("steps.recorder.merge_recording_parts", full_disk)
+    with pytest.raises(FFmpegRecordError):
+        await call.rec.stop_recording()
+    assert all(path.is_file() for path in call.paths)
+    assert call.manifest.exists() and not list(call.rec._audio_input_dir.glob("*.wav"))
+    call.complete.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("mic", "system", "quiet"),
+    [(-90, -24, "mic"), (-24, -90, "system"), (-90, -90, None), (-82, -24, None)],
+)
+def test_channel_advisory_requires_sustained_asymmetry_and_clears_on_return(mic, system, quiet):
+    activity = ChannelActivity()
+    for tick in range(120):
+        activity.observe(tick / 4, mic, system)
+        assert activity.quiet is None
+    activity.observe(30, mic, system)
+    assert activity.quiet == quiet
+    activity.observe(30.25, -35, -28)
+    assert activity.quiet is None

@@ -315,3 +315,53 @@ async def test_new_call_rearms_auto_start_and_only_stops_its_own_recording(recor
     assert not recorder.is_recording
     assert capture.await_count == 3
     notice.assert_called_once()
+
+
+@pytest.mark.parametrize("target", ["current", "previous", "unspecified"])
+async def test_manual_stop_cancels_only_matching_resume_before_waiting_for_recorder(
+    recording, monkeypatch, target
+):
+    recorder, detector, _, _ = recording
+    simulate_capture(recorder, monkeypatch, ["ready"])
+    await detector.check_once()
+    requested = {"current": recorder._meeting_id, "previous": "older_call", "unspecified": None}
+    recorder._recovering = True
+    recorder._first_audio_levels.clear()
+    entered = asyncio.Event()
+    stop = recorder.stop_recording_with_outcome
+
+    async def observe_stop(**kwargs):
+        entered.set()
+        return await stop(**kwargs)
+
+    monkeypatch.setattr(recorder, "stop_recording_with_outcome", observe_stop)
+    async with client_for(recorder, detector) as client:
+        async with recorder._state_lock:
+            pending = asyncio.create_task(
+                client.post("/api/recording/stop", json={"meeting_id": requested[target]})
+            )
+            await asyncio.wait_for(entered.wait(), 1)
+            assert not pending.done()
+            interrupted = recorder._first_audio_levels.is_set()
+            recorder._recovering = False
+        response = await pending
+        if target == "previous":
+            assert response.status_code == 409 and recorder.is_recording
+            assert (await client.post("/api/recording/stop")).status_code == 200
+        else:
+            assert response.status_code == 200 and not recorder.is_recording
+        assert interrupted == (target != "previous")
+
+
+async def test_late_stop_for_another_call_cannot_cancel_pending_automatic_start(
+    recording, monkeypatch
+):
+    recorder, detector, _, _ = recording
+    simulate_capture(recorder, monkeypatch, ["transient", "ready"])
+    await detector.check_once()
+    async with client_for(recorder, detector) as client:
+        response = await client.post("/api/recording/stop", json={"meeting_id": "older_call"})
+    assert response.status_code == 409
+    await detector.check_once()
+    assert recorder.is_recording
+    await recorder.stop_recording()

@@ -269,10 +269,10 @@ def make_default_embed_documents(
     def _embed(texts: list[str]) -> list[list[float]]:
         import unicodedata
 
-        from sentence_transformers import SentenceTransformer
+        from core.model_manager import load_embedding_model
 
         emb = config.embedding
-        model = SentenceTransformer(emb.model_name, device=emb.device)
+        model = load_embedding_model(emb.model_name, emb.device)
         prefixed = [unicodedata.normalize("NFC", f"{emb.passage_prefix}{t}") for t in texts]
         vecs = model.encode(prefixed, normalize_embeddings=True, show_progress_bar=False)
         return [[float(v) for v in row.tolist()] for row in vecs]

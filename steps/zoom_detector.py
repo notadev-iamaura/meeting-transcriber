@@ -21,7 +21,7 @@ from collections.abc import Callable, Coroutine
 from typing import TYPE_CHECKING, Any, cast
 
 from config import AppConfig, get_config
-from core.zoom_topic import ZoomTopicObservation
+from core.zoom_topic import ZoomTopicObservation, normalize_zoom_topic
 from steps.zoom_activity import ZoomAudioActivityChecker
 
 if TYPE_CHECKING:
@@ -115,6 +115,8 @@ class ZoomDetector:
         self._pending_start: CaptureStartError | None = None
         self._manual_generation = 0
         self._confirmed_audio = False
+        self._active_pids: tuple[int, ...] = ()
+        self._session_pids: tuple[int, ...] = ()
         self._sample_lock = asyncio.Lock()
 
         logger.info(
@@ -141,6 +143,40 @@ class ZoomDetector:
     def bind_recorder(self, recorder: AudioRecorder) -> None:
         """회의 변화와 다음 실제 오디오 표본에 자동 녹음기를 연결한다."""
         self._recorder = recorder
+        recorder.on_zoom_recovery_check(self._can_resume_zoom)
+
+    def _owns_active_session(self, session: ZoomTopicObservation) -> bool:
+        return (
+            self._is_meeting_active
+            and session is self._auto_session
+            and not session.ambiguous
+            and bool(self._session_pids)
+            and self._config.recording.enabled
+            and self._config.recording.auto_record_on_zoom
+        )
+
+    async def _can_resume_zoom(self, session: ZoomTopicObservation) -> bool:
+        """녹음기 잠금 안에서 호출되므로 폴링 잠금을 잡거나 회의 전이를 발생시키지 않는다."""
+        if not self._owns_active_session(session):
+            return False
+        try:
+            topic, ambiguous, authorized = await self._activity_checker.read_meeting_topic()
+            current = await self._activity_checker.check(require_coreaudio=True)
+        except Exception as exc:
+            logger.warning("Zoom 재개 전 회의 확인 실패 (%s)", type(exc).__name__)
+            return False
+        if not (
+            self._owns_active_session(session)
+            and current.source == "coreaudio"
+            and current.active
+            and current.active_pids == self._session_pids
+        ):
+            return False
+        title = normalize_zoom_topic(topic) if authorized else ""
+        if session.title and not title:
+            return False
+        session.observe(title, ambiguous=ambiguous)
+        return not session.ambiguous
 
     def cancel_recording_retry(self) -> None:
         """수동 시작·정지가 먼저 접수되면 진행 중인 자동 시작도 재예약할 수 없다."""
@@ -174,6 +210,7 @@ class ZoomDetector:
         else:
             if recorder.is_recording:
                 self._auto_session = self.observe_recording_topic()
+                self._session_pids = self._active_pids
                 recorder.track_zoom_topic(self._auto_session)
         # 두 번째 시도가 녹음기의 성공·실패 처리에 이르지 못한 경우도 최초 진단을 전달한다.
         if (
@@ -191,6 +228,7 @@ class ZoomDetector:
             recorder = self._recorder
             assert recorder is not None
             session, self._auto_session = self._auto_session, None
+            self._session_pids = ()
             try:
                 await recorder.stop_recording(zoom_session=session)
             except Exception as exc:
@@ -218,9 +256,11 @@ class ZoomDetector:
         """한 번의 확인 결과로 보류된 시작과 회의 전이를 순서대로 처리한다."""
         async with self._sample_lock:
             self._confirmed_audio = False
+            self._active_pids = ()
             try:
                 active = await self._check_zoom_process()
             except ProcessCheckError:
+                self._session_pids = ()
                 await self._finish_pending_start(False)
                 raise
             await self._finish_pending_start(active and self._confirmed_audio)
@@ -261,6 +301,12 @@ class ZoomDetector:
         try:
             result = await self._activity_checker.check()
             self._confirmed_audio = result.source == "coreaudio" and result.active
+            self._active_pids = result.active_pids if self._confirmed_audio else ()
+            if result.source != "coreaudio" or (
+                result.active and self._session_pids != self._active_pids
+            ):
+                # 관측이 끊기거나 다른 프로세스가 섞인 통화는 나중에 PID가 같아져도 이어 붙이지 않는다.
+                self._session_pids = ()
             logger.debug(
                 f"Zoom 활동 확인: active={result.active}, "
                 f"source={result.source}, processes={result.process_count}"
@@ -356,15 +402,17 @@ class ZoomDetector:
         while self._is_running:
             try:
                 is_active = await self._sample_meeting()
-                if is_active and self._recording_topic is not None:
+                observation = self._recording_topic
+                if is_active and observation is not None:
                     (
                         topic,
                         ambiguous,
                         authorized,
                     ) = await self._activity_checker.read_meeting_topic()
-                    self._recording_topic.observe(topic, ambiguous=ambiguous)
-                    if not authorized or self._recording_topic.ambiguous:
-                        self._recording_topic = None
+                    if self._recording_topic is observation:
+                        observation.observe(topic, ambiguous=ambiguous)
+                        if not authorized or observation.ambiguous:
+                            self._recording_topic = None
 
                 # 프로세스 확인 성공 시 에러 카운터 초기화
                 if consecutive_errors > 0:
@@ -445,13 +493,17 @@ class ZoomDetector:
         가 단락되지 않고 시작 콜백이 정상 발화된다 (회귀 방지).
         본 메서드는 종료 콜백을 발화하지 않는다 — 단순 cleanup 이다.
         """
+        self.cancel_recording_retry()
+        self._recording_topic = None
+        if self._auto_session is not None and self._recorder is not None:
+            self._auto_session = None
+            self._session_pids = ()
+            self._recorder.cancel_capture_resume()
         if not self._is_running:
             logger.debug("Zoom 감지기가 이미 중지 상태입니다.")
             return
 
         self._is_running = False
-        self.cancel_recording_retry()
-        self._auto_session = None
 
         if self._poll_task is not None:
             self._poll_task.cancel()

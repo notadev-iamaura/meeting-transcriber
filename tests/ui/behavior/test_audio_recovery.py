@@ -751,6 +751,178 @@ def test_stop_http_failure_restores_persistent_capture_warning(browser: Browser)
             context.close()
 
 
+def test_home_recovers_once_and_meeting_shows_preserved_gap(browser: Browser) -> None:
+    """기존 녹음 복구가 실패해도 재시도할 수 있고 저장한 공백은 회의에서 볼 수 있다."""
+    with audio_recovery_server("complete") as fixture:
+        pending = {
+            "id": "retry-id",
+            "name": "합성 녹음",
+            "captured_seconds": 45,
+            "short_recording": False,
+        }
+        fixture.recoverable = [pending]
+        posts = []
+
+        def recover(route: Route) -> None:
+            posts.append(route.request.method)
+            if len(posts) == 1:
+                route.fulfill(status=409, json={"detail": "현재 녹음을 마친 뒤 복구해 주세요."})
+                return
+            fixture.recoverable = []
+            fixture.recording_gaps = [{"start_seconds": 21.5, "end_seconds": 24.1}]
+            route.fulfill(
+                json={**pending, "name": "synthetic.wav", "gaps": fixture.recording_gaps}
+            )
+
+        page = browser.new_page()
+        try:
+            page.route("**/api/recording/recoverable/retry-id", recover)
+            page.goto(f"{fixture.url}/app")
+            home = page.locator("#homeRecovery")
+            expect(home).to_contain_text("45초")
+            button = home.get_by_role("button", name="남은 녹음 복구 합성 녹음")
+            button.click()
+            expect(home).to_contain_text("현재 녹음을 마친 뒤")
+            expect(button).to_be_enabled()
+            button.evaluate("el => { el.click(); el.click(); }")
+            expect(home).to_contain_text("synthetic.wav")
+            expect(home).to_contain_text("00:00:21–00:00:25")
+            expect(button).to_have_count(0)
+            assert posts == ["POST", "POST"]
+            page.reload()
+            expect(home).to_be_hidden()
+            page.goto(f"{fixture.url}/app/viewer/{MEETING_ID}")
+            gaps = page.locator("#viewerRecordingGaps")
+            expect(gaps).to_be_visible()
+            expect(gaps).to_contain_text("00:00:21–00:00:25")
+            expect(gaps).to_contain_text("무음")
+            fixture.recording_gaps = []
+            page.reload()
+            expect(page.locator(".utterance-text").first).to_be_visible()
+            expect(gaps).to_be_hidden()
+        finally:
+            page.close()
+
+
+def test_interruption_freezes_hud_then_keeps_gap_after_resume_and_save(browser: Browser) -> None:
+    """재연결 중에는 녹음 표시를 멈추고, 저장·전사·다시 열기까지 공백을 유지한다."""
+    with audio_recovery_server() as fixture:
+        page = browser.new_page()
+        try:
+            page.clock.install()
+            page.goto(f"{fixture.url}/app")
+            _control(page, "record-start")
+            expect(page.locator("#recordingChannelLevels")).to_be_visible()
+            fixture.recording.update(state="recovering", audio_levels=None)
+            _send_event(page, "recording_duration", fixture.recording)
+            overlay = page.locator("#recordingOverlay")
+            expect(overlay).to_contain_text("녹음 중단 · 재연결 중")
+            expect(overlay).to_contain_text("음성이 저장되지 않습니다")
+            expect(overlay.locator(".recording-wave")).to_be_hidden()
+            expect(page.locator("#recordingChannelLevels")).to_be_hidden()
+            page.clock.fast_forward(2200)
+            expect(page.locator("#recordingOverlayTimer")).to_have_text("00:00:37")
+            page.reload()
+            pill = page.locator("#recordingStatus")
+            expect(pill).to_be_visible()
+            expect(pill).to_contain_text("재연결 중")
+            expect(pill.locator(".recording-waveform")).to_be_hidden()
+            fixture.recording.update(
+                state="recording",
+                duration_seconds=45,
+                gaps=[{"start_seconds": 37.8, "end_seconds": 40.1}],
+                audio_levels={"mic_dbfs": -16, "system_dbfs": -22},
+            )
+            _send_event(page, "recording_duration", fixture.recording)
+            expect(pill).to_contain_text("녹음 재개됨")
+            expect(overlay).to_be_hidden()
+            page.locator("#recordingExpandBtn").click()
+            expect(page.locator("#recordingChannelLevels")).to_be_visible()
+            gap = "00:00:37–00:00:41"
+            expect(page.locator("#recordingContinuity")).to_contain_text(gap)
+            expect(page.locator("#recordingFailure")).to_be_hidden()
+            page.locator("#recordingOverlayStopBtn").click()
+            result = page.locator("#recordingOutcome")
+            expect(result).to_contain_text(gap)
+            _control(page, "record-complete")
+            expect(result).to_contain_text("전사 완료")
+            expect(result).to_contain_text(gap)
+            page.reload()
+            expect(result).to_contain_text(gap)
+            _control(page, "record-start")
+            expect(overlay).to_be_visible()
+            expect(page.locator("#recordingContinuity")).to_be_hidden()
+            expect(result).to_be_hidden()
+        finally:
+            page.close()
+
+
+def test_stop_during_reconnection_cancels_resume_once(browser: Browser) -> None:
+    """재개 대기 중에도 해당 녹음을 끝내고 늦은 진행 이벤트를 무시한다."""
+    with audio_recovery_server() as fixture:
+        page = browser.new_page()
+        try:
+            page.goto(f"{fixture.url}/app")
+            _control(page, "record-start")
+            expect(page.locator("#recordingOverlay")).to_be_visible()
+            fixture.recording.update(state="recovering")
+            late = {**fixture.recording, "state": "recording"}
+            _send_event(page, "recording_duration", fixture.recording)
+            with page.expect_request("**/api/recording/stop") as request:
+                page.get_by_role("button", name="녹음 끝내기", exact=True).click()
+            assert request.value.post_data_json == {"meeting_id": late["meeting_id"]}
+            expect(page.locator("#recordingOutcome")).to_be_visible()
+            _send_event(page, "recording_duration", late)
+            expect(page.locator("#recordingOverlay")).to_be_hidden()
+            expect(page.locator("#recordingStatus")).to_be_hidden()
+            assert fixture.stop_posts == 1
+        finally:
+            page.close()
+
+
+def test_quiet_input_is_a_hint_and_failed_recovery_keeps_previous_gaps(browser: Browser) -> None:
+    """순간 무음은 무시하고 한쪽 저음만 안내한다. 실제 중단은 별도 오류로 남긴다."""
+    with audio_recovery_server() as fixture:
+        page = browser.new_page()
+        try:
+            page.goto(f"{fixture.url}/app")
+            _control(page, "record-start")
+            expect(page.locator("#recordingChannelLevels")).to_be_visible()
+            hint = page.locator("#recordingContinuity")
+            fixture.recording.update(audio_levels={"mic_dbfs": -90, "system_dbfs": -15})
+            _send_event(page, "recording_duration", fixture.recording)
+            expect(hint).to_be_hidden()
+            fixture.recording.update(quiet_channel="mic")
+            _send_event(page, "recording_duration", fixture.recording)
+            expect(hint).to_contain_text("음소거 중이면 정상입니다")
+            fixture.recording.update(
+                quiet_channel="system", audio_levels={"mic_dbfs": -12, "system_dbfs": -90}
+            )
+            _send_event(page, "recording_duration", fixture.recording)
+            expect(hint).to_contain_text("Zoom의 스피커 설정")
+            expect(page.locator("#recordingFailure")).to_be_hidden()
+            fixture.recording.update(quiet_channel=None)
+            _send_event(page, "recording_duration", fixture.recording)
+            expect(hint).to_be_hidden()
+            fault = {
+                **fixture.failure(),
+                "phase": "capture",
+                "stage": "input_layout",
+                "error": "입력을 다시 연결하지 못했습니다.",
+                "gaps": [{"start_seconds": 12, "end_seconds": 16}],
+            }
+            fixture.recording = {"state": "idle", "is_recording": False, "last_error": fault}
+            _send_event(page, "recording_error", fault)
+            alert = page.locator("#recordingFailure")
+            expect(alert).to_contain_text("입력을 다시 연결하지 못했습니다")
+            expect(alert).to_contain_text("00:00:12–00:00:16")
+            expect(page.locator("#recordingOverlay")).to_be_hidden()
+            page.reload()
+            expect(alert).to_contain_text("00:00:12–00:00:16")
+        finally:
+            page.close()
+
+
 def test_only_one_stop_action_and_actual_transcription_state(browser: Browser) -> None:
     """대형·축소 화면에서 한 번 종료하고 회의 등록·대기·실행·완료를 순서대로 확인한다."""
     with audio_recovery_server() as fixture:

@@ -88,11 +88,11 @@ async def test_recheck_v2_compares_original_audio_against_current_edits_once(
     assert first.status_code == again.status_code == 200, first.text
     assert first.json() == again.json()
     state = first.json()
-    assert state["status"] == after and state["gap_evidence_version"] == 3
+    assert state["status"] == after and state["gap_evidence_version"] == 4
     assert not state["recheck_available"]
     assert state["short_recheck_available"]
     assert state["uncovered_intervals"] == ([[12.0, 18.0]] if after == "partial" else [])
-    assert json.loads(report.read_text())["version"] == 3
+    assert json.loads(report.read_text())["version"] == 4
     prepare.assert_called_once()
 
     # 구형 완료 저널이 복구되더라도 방금 마친 원음 검사 결과가 대체되지 않아야 한다.
@@ -114,7 +114,7 @@ async def test_recheck_v2_compares_original_audio_against_current_edits_once(
 
 @pytest.mark.parametrize(
     ("version", "status", "result_code"),
-    [(2, "empty", 200), (2, "no_speech", 200), (2, "retry_failed", 409), (4, "partial", 409)],
+    [(2, "empty", 200), (2, "no_speech", 200), (2, "retry_failed", 409), (5, "partial", 409)],
 )
 async def test_other_statuses_and_newer_reports_are_preserved(
     meeting: Any, monkeypatch: pytest.MonkeyPatch, version: int, status: str, result_code: int
@@ -136,13 +136,22 @@ async def test_other_statuses_and_newer_reports_are_preserved(
     prepare.assert_not_called()
 
 
-@pytest.mark.parametrize(("version", "status"), [(1, "partial"), (2, "complete"), (3, "complete")])
+@pytest.mark.parametrize(
+    ("version", "status"), [(1, "partial"), (2, "complete"), (3, "complete"), (3, "partial")]
+)
 async def test_opt_in_short_speech_checks_live_mic_wav_once_and_keeps_originals(
     meeting: Any, monkeypatch: pytest.MonkeyPatch, version: int, status: str
 ) -> None:
     report = meeting.cp / "mic_transcription.json"
     atomic_write_json_pinned(
-        report, dict(version=version, status=status, model="local-test", uncovered_intervals=[])
+        report,
+        dict(
+            version=version,
+            status=status,
+            model="local-test",
+            uncovered_intervals=[],
+            short_speech_checked=version == 3,
+        ),
     )
     own = dict(meeting.original["utterances"][0], speaker="나", start=1, end=4, text="직접 편집")
     atomic_write_json_pinned(meeting.source, dict(meeting.original, utterances=[own]))
@@ -155,6 +164,8 @@ async def test_opt_in_short_speech_checks_live_mic_wav_once_and_keeps_originals(
 
     verify = AsyncMock(side_effect=confirm)
     monkeypatch.setattr(meeting.pipeline, "_verify_short_mic_gaps", verify)
+    before_check = (await mic_api.request(meeting, "GET", "mic-transcription")).json()
+    assert before_check["short_recheck_available"]
     endpoint = "mic-transcription/recheck?verify_short_speech=true"
     first, duplicate = await asyncio.gather(
         *(mic_api.request(meeting, "POST", endpoint) for _ in range(2))
@@ -165,7 +176,7 @@ async def test_opt_in_short_speech_checks_live_mic_wav_once_and_keeps_originals(
     assert state["status"] == "partial" and state["uncovered_intervals"] == [[8.2, 9.2]]
     assert not state["recheck_available"] and not state["short_recheck_available"]
     saved = json.loads(report.read_text())
-    assert saved["version"] == 3 and saved["short_speech_checked"]
+    assert saved["version"] == 4 and saved["short_speech_checked"]
     assert (meeting.source.read_bytes(), meeting.audio.read_bytes()) == before
     verify.assert_awaited_once()
     meeting.pipeline._transcribe_wav.assert_not_awaited()
@@ -292,9 +303,9 @@ async def test_cancelled_wav_preparation_keeps_temp_file_and_lease_until_worker_
     meeting.pipeline._transcribe_wav.assert_not_awaited()
 
 
-@pytest.mark.parametrize("recovered", [False, True])
-async def test_retry_recovers_only_verified_short_gap_and_remembers_an_unfilled_gap(
-    meeting: Any, monkeypatch: pytest.MonkeyPatch, recovered: bool
+@pytest.mark.parametrize("ordinary_gap", [False, True])
+async def test_retry_publishes_the_verified_short_phrase_without_decoding_it_again(
+    meeting: Any, monkeypatch: pytest.MonkeyPatch, ordinary_gap: bool
 ) -> None:
     rows = [
         dict(
@@ -312,11 +323,17 @@ async def test_retry_recovers_only_verified_short_gap_and_remembers_an_unfilled_
             text="다음 주제로 넘어가요",
         ),
     ]
+    # 새 마이크 문장과 동시에 말한 상대의 편집 원문도 보존한다.
+    rows.insert(1, dict(meeting.original["utterances"][0], start=3.1, end=4.4))
     atomic_write_json_pinned(meeting.source, dict(meeting.original, utterances=rows))
-    spans = ((1, 3), (3.05, 4.45), (4.5, 7))
+    extra = ((10.0, 11.5),) if ordinary_gap else ()
+    spans = ((1, 3), (3.05, 4.45), (4.5, 7), *extra)
+    clips = ((1, 7), *extra)
     monkeypatch.setattr(
         "core.mic_transcription.prepare_recording_track",
-        lambda wav, *_: PreparedRecordingTrack(wav, (1, 7), -24, spans, spans),
+        lambda wav, *_: PreparedRecordingTrack(
+            wav, tuple(t for span in clips for t in span), -24, clips, spans
+        ),
     )
     phrase = "예약 내역을 확인합니다"
     result = TranscriptResult(
@@ -324,24 +341,26 @@ async def test_retry_recovers_only_verified_short_gap_and_remembers_an_unfilled_
     )
     meeting.pipeline._transcribe_wav.side_effect = [
         result,
-        result if recovered else EmptyTranscriptError("복구할 음성이 없습니다"),
+        EmptyTranscriptError("별도 구간 인식 실패"),
     ]
     assert (await mic_api.request(meeting, "POST", "mic-transcription/retry")).status_code == 202
     assert await meeting.worker._process_job(meeting.queue.get_job(meeting.job_id))
-    assert meeting.pipeline._transcribe_wav.await_count == 2
-    for call in meeting.pipeline._transcribe_wav.await_args_list:
-        assert call.kwargs["selected_provider"] == "local"
-        assert call.kwargs["prepared_track"].clip_timestamps == (3.05, 4.45)
+    calls = meeting.pipeline._transcribe_wav.await_args_list
+    assert all(call.kwargs["selected_provider"] == "local" for call in calls)
+    assert [call.kwargs["prepared_track"].clip_timestamps for call in calls] == [
+        (3.05, 4.45),
+        *extra,
+    ]
     state = (await mic_api.request(meeting, "GET", "mic-transcription")).json()
-    assert state["status"] == ("complete" if recovered else "partial")
-    assert state["uncovered_intervals"] == ([] if recovered else [[3.05, 4.45]])
+    assert state["status"] == ("partial" if ordinary_gap else "complete")
+    assert state["uncovered_intervals"] == [list(span) for span in extra]
     assert not state["short_recheck_available"]
     saved = json.loads((meeting.cp / "mic_transcription.json").read_text())
     assert saved["short_speech_checked"]
-    assert saved["verified_caption_edges"] == state["uncovered_intervals"]
+    assert saved["verified_caption_edges"] == []
     updated = json.loads(meeting.source.read_text())["utterances"]
     assert all(row in updated for row in rows)
-    assert [row["text"] for row in updated if row not in rows] == ([phrase] if recovered else [])
+    assert [row["text"] for row in updated if row not in rows] == [phrase]
 
 
 @pytest.mark.parametrize("matching_field", ["text", "original_text"])

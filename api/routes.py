@@ -111,7 +111,10 @@ get_recording_status = _recording_router.get_recording_status
 start_recording = _recording_router.start_recording
 stop_recording = _recording_router.stop_recording
 
+from api.routers import recording_recovery as _recovery_router  # noqa: E402
+
 router.include_router(_recording_router.router)
+router.include_router(_recovery_router.router)
 
 
 # 회의 상세 API 는 api.routers.meeting_detail 로 분리한다.

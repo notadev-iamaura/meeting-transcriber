@@ -14,6 +14,8 @@ from pathlib import Path
 
 import pytest
 
+from core.recording_recovery import merge_recording_parts, pending_recording_manifests
+
 pytestmark = pytest.mark.skipif(
     sys.platform != "darwin" or shutil.which("swiftc") is None,
     reason="macOS Swift 컴파일러가 필요한 장치 없는 네이티브 검사",
@@ -62,11 +64,21 @@ if CommandLine.arguments[1] == "--route-test" {
     exit(0)
 }
 let target = CommandLine.arguments[1]
-let descriptor = open(target, O_RDWR | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR)
+let descriptor = open(target, O_RDWR | O_CREAT | O_EXCL | O_EXLOCK, S_IRUSR | S_IWUSR)
 guard descriptor >= 0 else { fatalError("temporary file creation failed") }
 let output = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
 try output.write(contentsOf: wavHeader(rate: 16000, frames: 0))
 private let state = try SplitRecording(output: output, rate: 16000, mic: 0)
+if CommandLine.arguments.contains("--hold-checkpoint") {
+    let sample: [Int16] = [1234, -3000, -2000]
+    let second = Array(repeating: sample, count: 16000).flatMap { $0 }
+    for _ in 0..<Int(CommandLine.arguments[3])! {
+        try second.withUnsafeBufferPointer { try state.append($0.baseAddress!, frames: 16000) }
+    }
+    try FileHandle.standardError.write(contentsOf: Data("ready\n".utf8))
+    _ = readLine()
+    exit(0)
+}
 let samples = UnsafeMutablePointer<Int16>.allocate(capacity: 192)
 samples.initialize(repeating: 1500, count: 192)
 let buffer = UnsafeMutablePointer<AudioQueueBuffer>.allocate(capacity: 1)
@@ -135,6 +147,34 @@ exit(2)
     )
     assert result.returncode == 0, result.stderr
     return binary
+
+
+def test_native_checkpoint_survives_kill_and_recovers_tail(
+    capture_failure_binary: Path, tmp_path: Path
+) -> None:
+    """강제 종료 직전 마지막 헤더 뒤에 추가된 음성도 두 채널 그대로 복원한다."""
+    source = tmp_path / "meeting_20261203_142800.wav"
+    with subprocess.Popen(
+        [str(capture_failure_binary), str(source), "--hold-checkpoint", "7"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    ) as proc:
+        try:
+            assert proc.stderr is not None
+            assert select.select([proc.stderr], [], [], 5)[0]
+            assert proc.stderr.readline() == b"ready\n"
+            assert pending_recording_manifests(tmp_path) == []
+        finally:
+            proc.kill()
+            proc.wait(timeout=5)
+    with wave.open(str(source)) as audio:
+        assert audio.getnframes() == 6 * 16000
+    (manifest,) = pending_recording_manifests(tmp_path)
+    recovered = merge_recording_parts(manifest, tmp_path / "input" / source.name)
+    with wave.open(str(recovered.path)) as audio:
+        assert audio.getnframes() == 7 * 16000
+        assert audio.readframes(7 * 16000) == struct.pack("<hh", 1234, -2500) * (7 * 16000)
 
 
 def test_native_usb_route_and_tap_channels(capture_failure_binary: Path) -> None:

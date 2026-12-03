@@ -270,7 +270,9 @@
                 var _recMeetingId = null;
                 var _recTerminal = false;
                 var _recActive = false;
+                var _recRecovering = false;
                 var _recEpoch = 0;
+                var _recUpdate = 0;
                 var _recMinimum = 0;
                 var shortDialog = document.getElementById("shortRecordingDialog");
                 var _recStatusPending = null;
@@ -413,6 +415,7 @@
                         }
                         shortFolder.hidden = !detail.short_recording;
                         App.safeText(document.getElementById("recordingOutcomeMessage"), message);
+                        _setRecordingText("recordingOutcomeGaps", App.formatRecordingGaps(detail.gaps));
                         var links = document.getElementById("recordingOutcomeLinks");
                         links.replaceChildren();
                         delete links.dataset.ids;
@@ -428,41 +431,24 @@
                     var pad = function (n) { return n < 10 ? "0" + n : "" + n; };
                     return pad(m) + ":" + pad(s);
                 }
-                // Overlay 타이머용 HH:MM:SS 포맷 (레퍼런스 RecordingOverlay 스펙)
-                function _formatRecDurationLong(sec) {
-                    var s0 = Math.floor(sec);
-                    if (s0 < 0) s0 = 0;
-                    var h = Math.floor(s0 / 3600);
-                    var m = Math.floor((s0 % 3600) / 60);
-                    var s = s0 % 60;
-                    var pad = function (n) { return n < 10 ? "0" + n : "" + n; };
-                    return pad(h) + ":" + pad(m) + ":" + pad(s);
-                }
                 function _elapsedRecordingSeconds() {
-                    return _recBaseSeconds + (Date.now() - _recBaseWallClock) / 1000;
+                    return _recRecovering ? _recBaseSeconds : _recBaseSeconds + (Date.now() - _recBaseWallClock) / 1000;
                 }
                 function _renderRecDuration() {
                     var cur = _elapsedRecordingSeconds();
                     var remaining = Math.ceil(_recMinimum - cur);
                     ["recordingPillCountdown", "recordingOverlayCountdown"].forEach(function (id) {
                         var label = document.getElementById(id);
-                        label.hidden = remaining <= 0;
+                        label.hidden = _recRecovering || remaining <= 0;
                         if (!label.hidden) App.safeText(label, "전사 최소 길이까지 " + remaining + "초");
                     });
                     if (remaining <= 0 && shortDialog.open) shortDialog.close("continue");
                     var pillDur = document.getElementById("recordingDuration");
                     if (pillDur) App.safeText(pillDur, _formatRecDuration(cur));
                     var overlayTimer = document.getElementById("recordingOverlayTimer");
-                    if (overlayTimer) App.safeText(overlayTimer, _formatRecDurationLong(cur));
+                    if (overlayTimer) App.safeText(overlayTimer, App.formatRecordingClock(cur));
                     var overlayMeta = document.getElementById("recordingOverlayMetaDuration");
-                    if (overlayMeta) App.safeText(overlayMeta, _formatRecDurationLong(cur));
-                }
-                function _startRecTicker(initialSeconds) {
-                    _recBaseSeconds = initialSeconds || 0;
-                    _recBaseWallClock = Date.now();
-                    _renderRecDuration();
-                    if (_recTickTimer) clearInterval(_recTickTimer);
-                    _recTickTimer = setInterval(_renderRecDuration, 1000);
+                    if (overlayMeta) App.safeText(overlayMeta, App.formatRecordingClock(cur));
                 }
                 function _stopRecTicker() {
                     if (_recTickTimer) {
@@ -527,7 +513,7 @@
                     var valid = levels && Number.isFinite(levels.mic_dbfs)
                         && Number.isFinite(levels.system_dbfs);
                     panel.hidden = !valid;
-                    if (wave) wave.hidden = Boolean(valid);
+                    if (wave) wave.hidden = _recRecovering || Boolean(valid);
                     if (caption) App.safeText(caption, valid ? "채널별 입력 음량" : "녹음 진행 중");
                     if (valid) {
                         document.getElementById("recordingMicLevel").value = Math.max(-72, levels.mic_dbfs);
@@ -535,10 +521,57 @@
                     }
                 }
 
+                function _setRecordingText(id, text) {
+                    var el = document.getElementById(id);
+                    // 상태 폴링 때 같은 안내를 화면 읽기 프로그램이 다시 읽지 않도록 한다.
+                    if (el.textContent !== text) App.safeText(el, text);
+                    if (el.hidden !== !text) el.hidden = !text;
+                }
+
+                function _syncRecHUD(detail) {
+                    var recovering = detail.state === "recovering";
+                    _recMeetingId = detail.meeting_id || _recMeetingId;
+                    _setRecordingText("shortRecordingContinue", recovering ? "재연결 계속" : "계속 녹음");
+                    if (!recovering || !_recRecovering) _recBaseSeconds = detail.duration_seconds || 0;
+                    _recRecovering = recovering;
+                    _recBaseWallClock = Date.now();
+                    if (Number.isFinite(detail.min_duration_seconds)) _recMinimum = detail.min_duration_seconds;
+                    if (recovering && _recTickTimer) {
+                        clearInterval(_recTickTimer);
+                        _recTickTimer = null;
+                    }
+                    if (!recovering && !_recTickTimer) _recTickTimer = setInterval(_renderRecDuration, 1000);
+                    _renderRecDuration();
+                    _renderRecLevels(recovering ? null : detail.audio_levels);
+                    document.getElementById("recordingOverlay").toggleAttribute("data-recovering", recovering);
+                    document.getElementById("recordingStatus").toggleAttribute("data-recovering", recovering);
+                    var gaps = App.formatRecordingGaps(detail.gaps);
+                    var label = gaps ? "녹음 재개됨" : "녹음 중";
+                    var notes = [];
+                    if (recovering) {
+                        label = "녹음 중단 · 재연결 중";
+                        notes.push("연결될 때까지 음성이 저장되지 않습니다. 지금 끝내면 자동 재개를 취소합니다.");
+                    }
+                    if (gaps) notes.push(gaps);
+                    var quiet = "";
+                    if (!recovering && detail.quiet_channel === "mic") {
+                        quiet = "마이크 음량 낮음";
+                        notes.push("내 마이크가 한동안 조용합니다. 음소거 중이면 정상입니다. 말하고 있다면 입력 장치를 확인하세요.");
+                    } else if (!recovering && detail.quiet_channel === "system") {
+                        quiet = "상대 음량 낮음";
+                        notes.push("Zoom·시스템 소리가 한동안 작습니다. 상대방이 말하고 있다면 Zoom의 스피커 설정을 확인하세요.");
+                    }
+                    _setRecordingText("recordingPillLabel", label + (quiet ? " · " + quiet : ""));
+                    _setRecordingText("recordingOverlayTitle", label);
+                    _setRecordingText("recordingSourceLabel", recovering ? label : label + " · 시스템 오디오");
+                    _setRecordingText("recordingContinuity", notes.join("\n"));
+                }
+
                 function _finishRecHUD() {
                     if (shortDialog.open) shortDialog.close("continue");
                     _recEpoch += 1;
                     _recActive = false;
+                    _recRecovering = false;
                     _recTerminal = true;
                     _showRecHUD("none");
                     _stopRecTicker();
@@ -597,6 +630,7 @@
                             : "부분 녹음 파일을 보존했습니다. 불완전할 수 있어 자동 전사하지 않았습니다.")
                         : (startup ? "" : "저장된 부분 파일은 확인되지 않았습니다. 이번 녹음은 자동 전사하지 않았습니다."));
                     App.safeText(document.getElementById("recordingFailureAdvice"), advice);
+                    _setRecordingText("recordingFailureGaps", App.formatRecordingGaps(detail.gaps));
                     var names = Array.isArray(detail.partial_file_names) ? detail.partial_file_names : [];
                     var list = document.getElementById("recordingFailureFileList");
                     list.textContent = "";
@@ -619,7 +653,7 @@
                         helper_prepare: "헬퍼 준비", helper_launch: "헬퍼 시작", input_queue: "입력 대기열",
                         writer_queue: "저장 대기열", audio_convert: "오디오 변환", wav_write: "WAV 쓰기",
                         meter_write: "음량 기록", stop_wait: "종료 대기", device_stop: "장치 종료",
-                        wav_finalize: "WAV 마무리", process_exit: "프로세스 종료"
+                        wav_finalize: "WAV 마무리", process_exit: "프로세스 종료", frame_stall: "입력 프레임 중단"
                     };
                     var stage = Object.hasOwn(stages, detail.stage) ? stages[detail.stage] : "";
                     var domain = detail.error_domain;
@@ -644,6 +678,7 @@
                     _recMinimum = Number(detail.min_duration_seconds) || 0;
                     _recEpoch += 1;
                     _recActive = true;
+                    _recRecovering = false;
                     _recTerminal = false;
                     _recMeetingId = detail.meeting_id || null;
                     _recFailureSignature = "";
@@ -651,8 +686,7 @@
                     _hideOutcome();
                     if (failureNotice) failureNotice.hidden = true;
                     _showRecHUD(mode);
-                    _startRecTicker(detail.duration_seconds || 0);
-                    _renderRecLevels(detail.audio_levels);
+                    _syncRecHUD(detail);
                     _setRecStopping(false);
                 }
 
@@ -678,8 +712,10 @@
                 function _refreshRecordingStatus() {
                     if (_recStatusPending) return _recStatusPending;
                     var epoch = _recEpoch;
+                    var update = _recUpdate;
                     _recStatusPending = App.apiRequest("/recording/status").then(function (rec) {
-                        if (!rec || epoch !== _recEpoch) return false;
+                        // 조회 중 도착한 재연결·재개 알림을 이전 상태 응답으로 되돌리지 않는다.
+                        if (!rec || epoch !== _recEpoch || update !== _recUpdate) return false;
                         _recMinimum = Number(rec.min_duration_seconds) || 0;
                         if (rec.last_error) {
                             _renderRecordingFailure(rec.last_error);
@@ -689,10 +725,7 @@
                             if (!_recActive || (rec.meeting_id && rec.meeting_id !== _recMeetingId)) {
                                 _beginRecHUD(rec, "pill");
                             } else {
-                                _recBaseSeconds = rec.duration_seconds || 0;
-                                _recBaseWallClock = Date.now();
-                                _renderRecDuration();
-                                _renderRecLevels(rec.audio_levels);
+                                _syncRecHUD(rec);
                             }
                         } else if (_recActive && rec.state !== "stopping") {
                             _finishRecHUD();
@@ -731,24 +764,9 @@
                     // 백엔드 싱크 포인트: 기준선을 갱신하고 즉시 렌더
                     var detail = e.detail || {};
                     if (_recTerminal || !_currentRecEvent(detail)) return;
-                    _recActive = true;
-                    _recMeetingId = detail.meeting_id || _recMeetingId;
-                    _renderRecLevels(detail.audio_levels);
-                    var seconds = detail.duration_seconds || 0;
-                    _recBaseSeconds = seconds;
-                    _recBaseWallClock = Date.now();
-                    // 싱크가 왔는데 타이머가 없다면(복원 누락 등) 새로 시작
-                    if (!_recTickTimer) {
-                        var overlay = document.getElementById("recordingOverlay");
-                        var pill = document.getElementById("recordingStatus");
-                        // 현재 어느 쪽이 표시 중인지 확인 — overlay 우선, 없으면 pill
-                        var mode = (overlay && overlay.classList.contains("visible")) ? "overlay"
-                                 : (pill && pill.classList.contains("visible")) ? "pill"
-                                 : "overlay";
-                        _showRecHUD(mode);
-                        _recTickTimer = setInterval(_renderRecDuration, 1000);
-                    }
-                    _renderRecDuration();
+                    _recUpdate += 1;
+                    if (!_recActive) _beginRecHUD(detail, "overlay");
+                    else _syncRecHUD(detail);
                 });
                 function onRecordingError(e) {
                     var detail = e.detail || {};

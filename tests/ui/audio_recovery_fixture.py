@@ -75,6 +75,8 @@ class AudioRecoveryFixture:
         self.folder_opens = 0
         self.capture_status: str | None = None
         self.stop_posts = 0
+        self.recoverable: list[dict[str, Any]] = []
+        self.recording_gaps: list[dict[str, float]] = []
         self.mic = self.mic_state(mic_status)
         self.recording: dict[str, Any] = {"is_recording": False, "state": "idle"}
         self.utterances = [
@@ -219,6 +221,7 @@ class AudioRecoveryFixture:
             "discarded": False,
             "short_recording": self.short,
             "reason": "30초 미만이어서 자동 전사하지 않습니다." if self.short else "",
+            "gaps": self.recording.get("gaps", []),
         }
         self.recording = {"is_recording": False, "state": "idle", "last_stop": result}
         self.has_short_files |= self.short
@@ -226,7 +229,7 @@ class AudioRecoveryFixture:
 
     def api(
         self, path: str, method: str, payload: dict[str, Any] | None = None
-    ) -> tuple[int, dict[str, Any]]:
+    ) -> tuple[int, dict[str, Any] | list[dict[str, Any]]]:
         """실제 앱·모델·오디오 파일을 호출하지 않는 합성 응답을 만든다."""
         if path.startswith("/__fixture/"):
             return 200, self.control(path.rsplit("/", 1)[1])
@@ -241,6 +244,8 @@ class AudioRecoveryFixture:
             return 200, self.mic
         if path == "/api/recording/status":
             return 200, {**self.recording, "has_short_recordings": self.has_short_files}
+        if path == "/api/recording/recoverable":
+            return 200, self.recoverable
         if path == "/api/system/open-audio-folder":
             self.folder_opens += 1
             return 200, {"opened": True, "path": "/synthetic/짧은 녹음"}
@@ -283,7 +288,7 @@ class AudioRecoveryFixture:
         if path == "/api/meetings":
             return 200, {"meetings": [meeting], "total": 1}
         if path == f"/api/meetings/{MEETING_ID}":
-            return 200, meeting
+            return 200, {**meeting, "recording_gaps": self.recording_gaps}
         if path.endswith("/summary"):
             return 404, {"detail": "합성 요약 없음"}
         if path.endswith("/pipeline-state"):

@@ -1221,6 +1221,25 @@ button {
 }
 
 /* 액션 버튼 행 — 좌측 정렬, wrap 으로 좁은 화면 대응 */
+.home-recovery {
+  order: 1;
+  padding: 12px 16px;
+  background: var(--bg-secondary);
+  border: 0.5px solid var(--border);
+  border-radius: var(--radius);
+  font-size: 13px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+#homeRecoveryList > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 0;
+}
+
 .home-actions {
   order: 2;
   display: flex;

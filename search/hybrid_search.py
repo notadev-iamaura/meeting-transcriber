@@ -32,7 +32,12 @@ from pathlib import Path
 from typing import Any
 
 from config import AppConfig, get_config
-from core.model_manager import ModelLoadManager, await_native_inference, get_model_manager
+from core.model_manager import (
+    ModelLoadManager,
+    await_native_inference,
+    get_model_manager,
+    load_embedding_model,
+)
 from core.preflight import run_preflight
 from steps.embedder import _CHROMA_COLLECTION_NAME, _FTS_TABLE_NAME
 
@@ -896,7 +901,6 @@ class HybridSearchEngine:
         """sentence_transformers 모델을 로드한다.
 
         검색 쿼리 임베딩 생성을 위해 모델을 로드한다.
-        MPS 디바이스를 사용하여 Apple Silicon 가속을 활용한다.
 
         Returns:
             SentenceTransformer 모델 인스턴스
@@ -905,16 +909,7 @@ class HybridSearchEngine:
             ModelLoadError: 모델 로드 실패 시
         """
         try:
-            from sentence_transformers import SentenceTransformer
-
-            model = SentenceTransformer(
-                self._model_name,
-                device=self._device,
-            )
-            logger.info(
-                f"검색용 임베딩 모델 로드 완료: {self._model_name} (device={self._device})"
-            )
-            return model
+            return load_embedding_model(self._model_name, self._device)
         except Exception as e:
             raise ModelLoadError(f"검색용 임베딩 모델 로드 실패: {self._model_name} - {e}") from e
 

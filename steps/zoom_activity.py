@@ -71,6 +71,26 @@ class ZoomActivityResult:
     active: bool
     source: str
     process_count: int = 0
+    active_pids: tuple[int, ...] = ()
+
+
+def _active_audio_pids(processes: object) -> tuple[int, ...]:
+    """재개 판단에는 실제 오디오 I/O가 있는 Zoom 프로세스만 사용한다."""
+    if not isinstance(processes, list):
+        return ()
+    active: set[int] = set()
+    for row in processes:
+        if not isinstance(row, dict):
+            return ()
+        channels = (row.get("input", False), row.get("output", False))
+        if not all(isinstance(value, bool) for value in channels):
+            return ()
+        if any(channels):
+            pid = row.get("pid")
+            if type(pid) is not int or pid <= 0:
+                return ()
+            active.add(pid)
+    return tuple(sorted(active))
 
 
 class ZoomAudioActivityChecker:
@@ -151,10 +171,12 @@ class ZoomAudioActivityChecker:
         payload = await self._run_helper()
         processes = payload.get("processes", [])
         process_count = len(processes) if isinstance(processes, list) else 0
+        active = payload.get("active") is True
         return ZoomActivityResult(
-            active=bool(payload.get("active", False)),
+            active=active,
             source="coreaudio",
             process_count=process_count,
+            active_pids=_active_audio_pids(processes) if active else (),
         )
 
     async def aggregate_mic_channel(self, device_name: str) -> int | None:

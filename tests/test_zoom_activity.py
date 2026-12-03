@@ -73,7 +73,29 @@ async def test_coreaudio_backend_parses_helper_json(tmp_path) -> None:
     with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
         result = await checker.check()
 
-    assert result == ZoomActivityResult(active=True, source="coreaudio", process_count=1)
+    assert result == ZoomActivityResult(
+        active=True, source="coreaudio", process_count=1, active_pids=(123,)
+    )
+
+
+@pytest.mark.parametrize(
+    ("processes", "pids"),
+    [
+        ([{"pid": 8, "input": True}, {"pid": 5, "output": True}, {"pid": 9}], (5, 8)),
+        ([{"pid": 8, "input": True}, {"pid": 8, "output": True}], (8,)),
+        ([{"pid": 8, "input": True}, {"pid": 0, "output": True}], ()),
+        ([{"pid": True, "input": True}], ()),
+        ([{"pid": 8, "input": "false"}], ()),
+        (None, ()),
+    ],
+)
+async def test_only_verified_audio_process_ids_can_identify_a_resumable_call(processes, pids):
+    checker = ZoomAudioActivityChecker(process_name="CptHost")
+    payload = {"active": True, "processes": processes}
+    with patch.object(checker, "_run_helper", AsyncMock(return_value=payload)):
+        result = await checker.check()
+    assert result.active
+    assert result.active_pids == pids
 
 
 @pytest.mark.asyncio
