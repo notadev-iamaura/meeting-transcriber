@@ -467,3 +467,63 @@ def test_헤더는_길지만_실제_디코딩이_짧은_파일은_reject(
     assert result.duration_seconds is not None
     assert result.duration_seconds < 30.0
     _assert_media_failure(result)
+
+
+@pytest.mark.parametrize(
+    ("duration", "status"),
+    [("29.999", AudioQualityStatus.REJECT), ("30.000", AudioQualityStatus.ACCEPT)],
+)
+def test_mp3_decoder_padding_at_cutoff(
+    supported_format_boundary_matrix: dict[tuple[str, str], Path],
+    monkeypatch: pytest.MonkeyPatch,
+    duration: str,
+    status: AudioQualityStatus,
+) -> None:
+    """두 ffmpeg 측정 모두 529개 패딩 샘플을 포함해도 실제 길이로 판정한다."""
+    from core import audio_quality as quality
+
+    padded = float(duration) + 529 / 16000
+    monkeypatch.setattr(quality, "_measure_duration_seconds", lambda path: padded)
+    monkeypatch.setattr(
+        quality,
+        "_measure_mean_volume_db",
+        lambda *a, **kw: quality._MeasuredMeanVolume(
+            -18, decoded_duration_seconds=padded, media_diagnostic=None
+        ),
+    )
+    result = validate_audio_quality(
+        supported_format_boundary_matrix[("mp3", duration)], min_mean_db=-40, min_duration_s=30
+    )
+    assert result.status is status
+    assert result.duration_seconds == pytest.approx(float(duration))
+
+
+@pytest.mark.parametrize(
+    ("encoder", "delay", "decoded", "expected"),
+    [
+        (b"Lavc63.24", 47, 480513, 479984),
+        (b"Lavc63.24", 47, 479984, 479984),  # 이미 보정한 디코더
+        (b"Lavc63.24", 576, 479984, 479984),
+        (b"Lavc63.01", 47, 480513, 480513),
+        (b"Lavc63.24", 47, 480500, 480500),  # 불일치하는 프레임 수
+    ],
+)
+def test_mp3_encoder_delay_requires_matching_header(
+    encoder: bytes, delay: int, decoded: int, expected: int
+) -> None:
+    """같은 PCM의 9.0.2와 9.1 헤더를 대조한다. ID3 안의 유사 태그는 무시한다."""
+    from io import BytesIO
+
+    from core.audio_quality import _lavc_gapless_frames
+
+    tag = bytearray(144)
+    tag[:4] = b"Info"
+    tag[4:8] = (15).to_bytes(4, "big")
+    tag[8:12] = (836).to_bytes(4, "big")
+    tag[120:129] = encoder
+    tag[141:144] = (delay * 4096 + 976).to_bytes(3, "big")
+    frame = b"\xff\xf3\x88\xc4" + bytes(9) + tag
+    prefix = b"ID3\x04\0\0\0\0\0\x04Info"
+    assert _lavc_gapless_frames(BytesIO(prefix + frame), decoded) == expected
+    assert _lavc_gapless_frames(BytesIO(frame), decoded) == expected
+    assert _lavc_gapless_frames(BytesIO(frame[:-1]), decoded) == decoded

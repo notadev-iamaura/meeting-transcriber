@@ -65,6 +65,9 @@
 /* 녹음 상태 표시: 화면 상단 가운데 플로팅 필 */
 .recording-status {
   position: fixed;
+  width: max-content;
+  max-width: calc(100vw - 20px);
+  box-sizing: border-box;
   top: -50px;
   left: 50%;
   transform: translateX(-50%);
@@ -95,6 +98,26 @@
   /* visible 로 복귀할 때는 transition delay 없이 즉시 노출 */
   transition: top var(--duration-slow) var(--ease-macos),
               visibility 0s linear 0s;
+}
+
+.recording-status[data-recovering] {
+  background: color-mix(in srgb, var(--warning) 45%, black);
+}
+
+.recording-status[data-recovering] .recording-waveform,
+.recording-overlay[data-recovering] .recording-meta {
+  display: none;
+}
+
+.recording-status[data-recovering] .recording-dot,
+.recording-overlay[data-recovering] .status-dot {
+  animation: none;
+  background: var(--warning);
+}
+
+@media (max-width: 480px) {
+  .recording-status .recording-waveform { display: none; }
+  .recording-status button { flex-shrink: 0; }
 }
 
 /* 녹음 빨간 점 */
@@ -247,6 +270,8 @@
   position: relative;
   width: 520px;
   max-width: 92vw;
+  max-height: 90vh;
+  overflow-y: auto;
   padding: 32px 36px 28px;
   background: var(--bg-card);
   border: 0.5px solid var(--border);
@@ -256,6 +281,22 @@
   flex-direction: column;
   align-items: stretch;
   gap: 20px;
+}
+
+.recording-continuity {
+  margin: 0;
+  padding-left: 12px;
+  border-left: 2px solid var(--border);
+  color: var(--text-primary);
+  font-size: var(--fs-13);
+  line-height: 1.55;
+  white-space: pre-line;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.recording-overlay[data-recovering] .recording-continuity {
+  border-left-color: var(--warning);
 }
 
 /* 소스 라벨 줄: 빨간 점 + "녹음 중 · 시스템 오디오" */

@@ -68,6 +68,25 @@
         return pad(m) + ":" + pad(s);
     }
 
+    function formatRecordingClock(seconds) {
+        var time = formatTime(Math.max(0, seconds));
+        return time.split(":").length === 2 ? "00:" + time : time.padStart(8, "0");
+    }
+
+    function formatRecordingGaps(gaps) {
+        if (!Array.isArray(gaps)) return "";
+        var ranges = [];
+        gaps.forEach(function (gap) {
+            if (!gap || !Number.isFinite(gap.start_seconds) || gap.start_seconds < 0) return;
+            var start = formatRecordingClock(gap.start_seconds);
+            if (Number.isFinite(gap.end_seconds) && gap.end_seconds > gap.start_seconds) {
+                // 짧은 공백도 보이도록 시작과 끝을 바깥쪽 초로 표시한다.
+                ranges.push(start + "–" + formatRecordingClock(Math.ceil(gap.end_seconds)));
+            }
+        });
+        return ranges.length ? "녹음이 비어 있는 구간(약) " + ranges.join(", ") : "";
+    }
+
     /**
      * ISO 날짜 문자열을 한국어 날짜 형식(YYYY-MM-DD HH:MM)으로 포맷한다.
      * @param {string} dateStr - ISO 날짜 문자열
@@ -195,7 +214,7 @@
             var detail = errorData.detail || getHttpErrorMessage(response.status);
             var err = new Error(detail);
             err.status = response.status;
-            if (endpoint === "/recording/start") err.recordingError = errorData.recording_error;
+            if (errorData.recording_error) err.recordingError = errorData.recording_error;
             throw err;
         }
         // 204 No Content 등 body 가 없는 응답 처리
@@ -900,6 +919,8 @@
 
         // 유틸리티
         formatTime: formatTime,
+        formatRecordingClock: formatRecordingClock,
+        formatRecordingGaps: formatRecordingGaps,
         formatDate: formatDate,
         escapeHtml: escapeHtml,
         safeText: safeText,

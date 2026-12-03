@@ -1102,21 +1102,12 @@ class TestPerformanceOptimizations:
 
     @pytest.mark.asyncio
     async def test_PERF010_병렬_검색_실행(self) -> None:
-        """PERF-010: 벡터 검색과 FTS5 검색이 병렬로 실행되는지 확인한다.
+        """두 검색이 모두 진입하기 전에는 어느 쪽도 결과를 반환할 수 없다."""
+        from threading import Barrier
 
-        각 검색에 `SLEEP` 만큼 지연을 주고 전체 소요 시간을 측정한다.
-        - 순차 실행: 약 2*SLEEP
-        - 병렬 실행: 약 SLEEP
-
-        threshold 는 `SLEEP * 1.9` 로 두어 CI 러너(특히 macOS runner) 의
-        추가 오버헤드(스케줄링·GC·I/O·동시 실행 중인 다른 job)를 흡수하면서도
-        순차 실행(2.0×)은 확실히 걸러낸다. PR #12 CI 에서 0.352초 관찰(임계값
-        0.35 간발 초과)로 1.9× 로 완화. 순차(2×=0.40) 와의 여유는 0.02 초 확보.
-        """
-        import time
-
-        SLEEP = 0.2  # 각 검색 지연 (초)
-        THRESHOLD = SLEEP * 1.9  # 병렬 판정 임계 — 순차(2×)와 병렬(1×) 사이
+        # 머신 부하에 따라 달라지는 총 시간 대신 두 작업의 실행이 겹쳤는지 확인한다.
+        # 순차 구현은 첫 번째 작업에서 대기가 깨져 두 결과를 반환할 수 없다.
+        both_started = Barrier(2, timeout=5)
         engine = self._create_engine_with_caching()
 
         # mock 임베딩 모델 설정
@@ -1124,32 +1115,26 @@ class TestPerformanceOptimizations:
         mock_model.encode.return_value = [MagicMock(tolist=MagicMock(return_value=[0.1] * 384))]
         engine._embed_model = mock_model
 
-        def slow_vector_search(*args: Any, **kwargs: Any) -> list:
-            time.sleep(SLEEP)
+        def paired_vector_search(*args: Any, **kwargs: Any) -> list:
+            both_started.wait()
             return _make_vector_results(2)
 
-        def slow_fts_search(*args: Any, **kwargs: Any) -> list:
-            time.sleep(SLEEP)
+        def paired_fts_search(*args: Any, **kwargs: Any) -> list:
+            both_started.wait()
             return _make_fts_results(2)
 
         with (
             patch(
                 "search.hybrid_search._search_vector",
-                side_effect=slow_vector_search,
+                side_effect=paired_vector_search,
             ),
             patch(
                 "search.hybrid_search._search_fts",
-                side_effect=slow_fts_search,
+                side_effect=paired_fts_search,
             ),
         ):
-            start = time.monotonic()
             response = await engine.search("테스트 쿼리")
-            elapsed = time.monotonic() - start
 
-        assert elapsed < THRESHOLD, (
-            f"검색이 병렬로 실행되지 않음: {elapsed:.3f}초 "
-            f"(순차 실행 예상: ~{2 * SLEEP:.2f}초, 병렬 예상: ~{SLEEP:.2f}초, "
-            f"임계값: {THRESHOLD:.2f}초)"
-        )
+        assert not both_started.broken
         assert response.vector_count == 2
         assert response.fts_count == 2

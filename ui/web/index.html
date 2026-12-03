@@ -242,6 +242,7 @@
     <p id="recordingFailureMessage"></p>
     <p class="recording-failure-time" id="recordingFailureDiagnostic" hidden></p>
     <p id="recordingFailurePreserved"></p>
+    <p id="recordingFailureGaps" hidden></p>
     <details id="recordingFailureFiles" hidden>
       <summary>보존된 부분 파일</summary>
       <ul id="recordingFailureFileList"></ul>
@@ -253,15 +254,16 @@
     <div role="status" aria-live="polite" aria-atomic="true">
       <strong id="recordingOutcomeTitle"></strong>
       <p id="recordingOutcomeMessage"></p>
+      <p id="recordingOutcomeGaps" hidden></p>
     </div>
     <div id="recordingOutcomeLinks"></div>
     <button type="button" class="btn-secondary" id="recordingOutcomeShortFolder" hidden>짧은 녹음 폴더 열기</button>
     <button type="button" class="btn-secondary" id="recordingOutcomeClose" aria-label="녹음 결과 닫기">닫기</button>
   </section>
 
-  <div id="recordingStatus" class="recording-status" role="status" aria-live="polite" aria-hidden="true" hidden inert>
+  <div id="recordingStatus" class="recording-status" aria-hidden="true" hidden inert>
     <span class="recording-dot" aria-hidden="true"></span>
-    <span class="recording-text">녹음 중</span>
+    <span class="recording-text" id="recordingPillLabel" role="status">녹음 중</span>
     <div class="recording-waveform" aria-hidden="true">
       <span></span><span></span><span></span><span></span>
       <span></span><span></span><span></span><span></span>
@@ -323,6 +325,7 @@
         <span>·</span>
         <span id="recordingOverlayMetaLevel">녹음 진행 중</span>
       </div>
+      <p id="recordingContinuity" class="recording-continuity" role="status" hidden></p>
       <div class="recording-actions">
         <button type="button" class="rec-btn ghost" data-recording-action="minimize" aria-label="녹음 HUD 최소화">최소화</button>
         <button type="button" class="rec-btn primary" data-recording-action="stop" id="recordingOverlayStopBtn">녹음 끝내기</button>

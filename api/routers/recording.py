@@ -3,16 +3,23 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Request, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from api.dependencies import get_recorder as _get_recorder
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+
+class RecordingGap(BaseModel):
+    """녹음 시작 기준으로 음성을 저장하지 못한 구간."""
+
+    start_seconds: float
+    end_seconds: float
 
 
 class RecordingErrorResponse(BaseModel):
@@ -32,6 +39,7 @@ class RecordingErrorResponse(BaseModel):
     acknowledged: bool = False
     partial_files_preserved: bool
     partial_file_names: list[str]
+    gaps: list[RecordingGap] = Field(default_factory=list)
 
 
 class RecordingStopOutcome(BaseModel):
@@ -45,13 +53,14 @@ class RecordingStopOutcome(BaseModel):
     reason: str
     files: list[str]
     expected_files: int
+    gaps: list[RecordingGap] = Field(default_factory=list)
 
 
 class RecordingStatusResponse(BaseModel):
     """녹음 상태 응답 스키마.
 
     Attributes:
-        state: 녹음 상태 ("idle", "recording", "stopping")
+        state: 녹음 상태 ("idle", "recording", "recovering", "stopping")
         is_recording: 녹음 중 여부
         duration_seconds: 현재 녹음 경과 시간 (초)
         meeting_id: 현재 녹음 중인 회의 ID
@@ -68,6 +77,8 @@ class RecordingStatusResponse(BaseModel):
     device: str | None = None
     is_system_audio: bool = False
     audio_levels: dict[str, float] | None = None
+    quiet_channel: Literal["mic", "system"] | None = None
+    gaps: list[RecordingGap] = Field(default_factory=list)
     last_error: RecordingErrorResponse | None = None
     last_stop: RecordingStopOutcome | None = None
 
@@ -197,7 +208,7 @@ async def start_recording(
 
 @router.post("/recording/stop")
 async def stop_recording(
-    request: Request, body: RecordingStartRequest | None = None
+    request: Request, response: Response, body: RecordingStartRequest | None = None
 ) -> dict[str, Any]:
     """녹음을 정지한다.
 
@@ -211,29 +222,35 @@ async def stop_recording(
         HTTPException: 서버 에러(500)
     """
     recorder = _get_recorder(request)
-    from steps.recorder import FFmpegRecordError
+    from steps.recorder import FFmpegRecordError, RecordingInterruptedError
 
-    _cancel_zoom_start_retry(request)
+    expected = body.meeting_id if body else None
+    if not expected or expected == recorder._meeting_id:
+        _cancel_zoom_start_retry(request)
     try:
-        result, outcome = await recorder.stop_recording_with_outcome(
-            expected_meeting_id=body.meeting_id if body else None
-        )
+        result, outcome = await recorder.stop_recording_with_outcome(expected_meeting_id=expected)
         if outcome is None:
             raise HTTPException(status_code=409, detail="요청한 녹음이 진행 중이지 않습니다.")
-        response = {
+        receipt = {
             "status": "ok",
             "message": "녹음을 끝냈습니다.",
             **outcome,
         }
         if result is not None:
-            response.update(
+            receipt.update(
                 file_path=str(result.file_path),
                 duration_seconds=result.duration_seconds,
                 audio_device=result.audio_device,
             )
-        return response
+        return receipt
     except HTTPException:
         raise
+    except RecordingInterruptedError as e:
+        response.status_code = 409
+        return {
+            "detail": str(e),
+            "recording_error": RecordingErrorResponse(**e.failure).model_dump(),
+        }
     except FFmpegRecordError as e:
         raise HTTPException(
             status_code=500,

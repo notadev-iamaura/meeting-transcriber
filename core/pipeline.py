@@ -1953,14 +1953,28 @@ class PipelineManager:
         candidates: list[list[float]] | None = None,
     ) -> list[list[float]]:
         """짧은 음성만 로컬에서 다시 듣고 양옆 자막과 대조한다."""
-        from core.mic_transcription import mic_caption_edge_candidates, verified_mic_caption_edges
-        from steps.transcriber import EmptyTranscriptError
+        from core.mic_transcription import mic_caption_edge_candidates
 
         if candidates is None:
             candidates = mic_caption_edge_candidates(track, rows, settings)
-        if not candidates:
-            return []
+        confirmed, _ = await self._recognize_short_mic_gaps(track, rows, model, candidates)
+        return confirmed
+
+    async def _recognize_short_mic_gaps(
+        self,
+        track: PreparedRecordingTrack,
+        rows: list[dict[str, Any]],
+        model: str,
+        candidates: list[list[float]],
+    ) -> tuple[list[list[float]], list[Any]]:
+        """누락으로 확인한 구간과 그 판정에 실제로 사용한 문장을 함께 반환한다."""
+        from core.mic_transcription import _clip_mic_gap_segments, verified_mic_caption_edges
+        from steps.transcriber import EmptyTranscriptError
+
         confirmed: list[list[float]] = []
+        segments: list[Any] = []
+        if not candidates:
+            return confirmed, segments
         async with self._model_manager.residency_scope(
             "whisper", reuse_key=model, inherit_active=True
         ):
@@ -1990,8 +2004,10 @@ class PipelineManager:
                     )
                 except EmptyTranscriptError:
                     continue
-                confirmed.extend(verified_mic_caption_edges(batch, rows, result.segments))
-        return confirmed
+                verified = verified_mic_caption_edges(batch, rows, result.segments)
+                confirmed.extend(verified)
+                segments.extend(_clip_mic_gap_segments(result.segments, verified, verified))
+        return confirmed, segments
 
     async def _transcribe_wav(
         self,

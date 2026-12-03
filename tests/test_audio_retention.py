@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import json
 import os
 import sqlite3
@@ -16,7 +17,14 @@ import pytest
 from config import AppConfig, LifecycleConfig, PathsConfig
 from core.job_queue import AsyncJobQueue, JobQueue, JobQueueError, JobStatus
 from core.meeting_mutation import MeetingMutationCoordinator
+from core.recording_recovery import (
+    _wav_header,
+    acquire_recording_lock,
+    merge_recording_parts,
+    pending_recording_manifests,
+)
 from security import audio_retention as retention
+from steps.zoom_capture_session import ZoomCaptureSession
 
 NOW = datetime(2026, 11, 21, 14)
 Store = tuple[AppConfig, AsyncJobQueue, MeetingMutationCoordinator]
@@ -55,6 +63,90 @@ def _seed(
     cp.mkdir(exist_ok=True, parents=True)
     (cp / "correct.json").write_text('{"text":"전사문"}')
     return jobs.queue.add_job(meeting_id, str(audio), initial_status=status), audio, output
+
+
+def _capture_part(session: ZoomCaptureSession, path: Path) -> None:
+    with path.open("xb") as writer:
+        fcntl.flock(writer, fcntl.LOCK_EX)
+        writer.write(_wav_header(16000, 0) + bytes(64000))
+        writer.flush()
+        session.remember_file(path)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("publish", [False, True])
+async def test_interrupted_audio_expires_from_capture_time_only_when_enabled(
+    store: Store, publish: bool
+) -> None:
+    config, _, _ = store
+    folder = config.paths.resolved_recordings_temp_dir
+    folder.mkdir()
+    first = folder / "meeting_20200101_100000.wav"
+    session = ZoomCaptureSession(first)
+    start = datetime.fromisoformat(
+        json.loads(session.manifest.read_text())["retention"]["recorded_at"]
+    )
+    try:
+        _capture_part(session, first)
+        session.confirm(1, 16000)
+        session.record_failure({"exit_code": 2})
+        resumed = session.prepare_next()
+        _capture_part(session, resumed)  # 같은 통화인지 확인하기 전에 종료됐다.
+    finally:
+        session.close()
+    if publish:
+        merge_recording_parts(session.manifest, config.paths.resolved_audio_input_dir / first.name)
+    expires = start + timedelta(days=45)
+    assert (
+        await retention.expire_recording_audio(*store, now=expires - timedelta(microseconds=1))
+    ).deleted_files == 0
+    config.lifecycle.audio_retention_enabled = False
+    assert (await retention.expire_recording_audio(*store, now=expires)).deleted_files == 0
+    config.lifecycle.audio_retention_enabled = True
+    with acquire_recording_lock(session.manifest):
+        assert (await retention.expire_recording_audio(*store, now=expires)).deleted_files == 0
+    with resumed.open("rb") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        assert (await retention.expire_recording_audio(*store, now=expires)).deleted_files == 0
+    expected = 1 if publish else 2
+    size = resumed.stat().st_size
+    result = await retention.expire_recording_audio(*store, now=expires)
+    assert result.deleted_files == expected and result.bytes_freed == expected * size
+    assert not first.exists() and not resumed.exists()
+    assert (config.paths.resolved_audio_input_dir / first.name).exists() is publish
+    assert (await retention.expire_recording_audio(*store, now=expires)).deleted_files == 0
+
+
+@pytest.mark.asyncio
+async def test_legacy_unverified_replaced_and_edited_parts_are_never_claimed(store: Store) -> None:
+    config, _, _ = store
+    folder = config.paths.resolved_recordings_temp_dir
+    folder.mkdir()
+    raw = _wav_header(16000, 0) + bytes(64000)
+    legacy = folder / "meeting_20200101_090000.wav"
+    legacy.write_bytes(raw)
+    (journal,) = pending_recording_manifests(folder)
+    assert "retention" not in json.loads(journal.read_text())
+    paths = [folder / f"meeting_20200101_10000{i}.wav" for i in range(4)]
+    for i, path in enumerate(paths):
+        session = ZoomCaptureSession(path)
+        try:
+            if i == 0:
+                path.write_bytes(raw)  # 캡처 소유를 확인하지 못한 파일
+            else:
+                _capture_part(session, path)
+        finally:
+            session.close()
+    paths[1].rename(folder / "previous.wav")
+    paths[1].write_bytes(raw)
+    paths[2].write_bytes(_wav_header(16000, 1) + bytes(64000))
+    paths[3].unlink()
+    paths[3].symlink_to(legacy)
+    result = await retention.expire_recording_audio(
+        *store, now=datetime.now().astimezone() + timedelta(days=90)
+    )
+    assert result.deleted_files == 0
+    assert legacy.read_bytes() == raw and all(path.exists() for path in paths)
 
 
 @pytest.mark.asyncio

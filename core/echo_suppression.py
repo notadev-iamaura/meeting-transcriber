@@ -141,19 +141,14 @@ def _predict(
     return convolution[start : start + samples]
 
 
-def _fit_sparse_paths(
-    reference: NDArray[np.float32],
+def _sparse_weights(
+    played: NDArray[np.float64],
     captured: NDArray[np.float64],
-    train: list[_Window],
-    width: int,
-    history: int,
     direct_gain: float,
-    rate: int,
-) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+) -> tuple[NDArray[np.float64], list[int], NDArray[np.float64]]:
     """뚜렷한 직접음과 소수 반사 지연을 고르고 같은 훈련 구간에서 계수를 다시 맞춘다."""
-    played = np.stack(
-        [reference[span.start : span.start + width + history] for span in train]
-    ).astype(np.float64)
+    width = captured.shape[1]
+    history = played.shape[1] - width
     size = _fft_size(2 * width + history)
     spectrum = np.fft.rfft(played, n=size, axis=1)
     prefix = np.pad(np.cumsum(played**2, axis=1), ((0, 0), (1, 0)))
@@ -186,13 +181,9 @@ def _fit_sparse_paths(
         )
         residual = (target - design @ coefficients).reshape(captured.shape)
     taps = np.zeros(history + 1, dtype=np.float64)
-    grouped = np.zeros_like(taps)
     if positions and np.sum(np.abs(coefficients)) <= 3.2:
         taps[history - np.array(positions)] = coefficients
-        # 스피커 응답 한 갈래가 여러 샘플에 걸치면 한 점만 추정한 필터에 말소리 잔향이
-        # 남는다. 뚜렷한 갈래의 이웃만 같이 맞춰 독립 잡음·겹말을 학습하는 자유도를 줄인다.
-        grouped = _fit_reflection_clusters(played, captured, residual, positions, rate)
-    return taps, grouped
+    return taps, positions, residual
 
 
 def _fit_reflection_clusters(
@@ -308,7 +299,16 @@ def _validated_path(
         return np.concatenate((response[size - earlier :], response[: later + 1]))
 
     reflected = room_taps(transfer)
-    sparse, grouped = _fit_sparse_paths(reference, captured, train, width, history, gain, rate)
+    full = np.stack([reference[w.start : w.start + width + history] for w in train]).astype(
+        np.float64
+    )
+    sparse, positions, residual = _sparse_weights(full, captured, gain)
+    grouped = (
+        _fit_reflection_clusters(full, captured, residual, positions, rate)
+        if np.any(sparse)
+        else np.zeros_like(sparse)
+    )
+    del full
     candidates = [
         (np.array([gain]), delay),
         (reflected, delay - earlier),
@@ -355,9 +355,8 @@ def _validated_path(
         shift = max(0, shift)
         if len(taps) and shift <= history:
             estimate = _predict(reference, taps, shift, history, len(mic))
-            candidates.append(
-                (taps, _align_replayed_path(estimate, captured, train, shift, history, rate))
-            )
+            aligned = _align_replayed_path(estimate, captured, train, shift, history, rate)
+            candidates.append((taps[: history - aligned + 1], aligned))
     best_path = None
     best_error = float("inf")
     short = width < rate // 2
@@ -580,6 +579,146 @@ def _replay_still_present(
     return bool(np.any(valid))
 
 
+def _compression_curve(
+    prediction: NDArray[np.float64], target: NDArray[np.float64]
+) -> tuple[NDArray[np.float64], NDArray[np.float64]] | None:
+    """소리가 클수록 덜 커지는 전달 특성을 학습한다. 0은 항상 0으로 보낸다."""
+    magnitude = np.abs(prediction)
+    peak = float(magnitude.max())
+    if peak < 1e-5 or not np.isfinite(peak):
+        return None
+    bins = np.minimum((magnitude * (96 / peak)).astype(np.intp), 95)
+    counts = np.bincount(bins)
+    used = counts >= 2
+    centers = np.bincount(bins, magnitude)[used] / counts[used]
+    levels = np.bincount(bins, np.sign(prediction) * target)[used] / counts[used]
+    positive = centers > 0
+    if np.count_nonzero(positive) < 8:
+        return None
+    return np.r_[0, centers[positive]], np.maximum.accumulate(np.r_[0, levels[positive]])
+
+
+def _extend_compression_curve(
+    mic: NDArray[np.float32],
+    raw: NDArray[np.float64],
+    prediction: NDArray[np.float64],
+    peak: float,
+    ceiling: float,
+    windows: list[_Window],
+    width: int,
+) -> NDArray[np.float64]:
+    """큰 소리가 압축되어 최초 후보에서 빠지면 별도 훈련·검증을 거쳐 곡선 끝을 연장한다."""
+    reserved = {w.start for w in windows}
+    louder = []
+    for start in range(0, len(mic) - width + 1, width):
+        span = slice(start, start + width)
+        if start in reserved or np.max(np.abs(raw[span])) <= peak:
+            continue
+        if np.sum((mic[span] - prediction[span]) ** 2) <= 0.003 * np.sum(mic[span] ** 2):
+            louder.append(span)
+    if len(louder) < 2:
+        return prediction
+    louder.sort(key=lambda span: float(np.max(np.abs(raw[span]))), reverse=True)
+    train = louder[::2]
+    extension = _compression_curve(
+        np.concatenate([raw[s] for s in train]), np.concatenate([mic[s] for s in train])
+    )
+    if extension is None:
+        return prediction
+    levels, output = extension
+    high = levels > peak
+    levels = np.r_[peak, levels[high]]
+    output = np.r_[ceiling, np.maximum(output[high], ceiling)]
+    candidate = prediction.copy()
+    above = np.abs(raw) > peak
+    candidate[above] = np.sign(raw[above]) * np.interp(np.abs(raw[above]), levels, output)
+    for span in louder[1::2]:
+        selected = above[span]
+        target = mic[span][selected]
+        old_error = np.sum((target - prediction[span][selected]) ** 2)
+        if np.sum((target - candidate[span][selected]) ** 2) >= old_error:
+            return prediction
+    return candidate
+
+
+def _compressed_replay(
+    mic: NDArray[np.float32],
+    reference: NDArray[np.float32],
+    rate: int,
+    windows: list[_Window],
+    linear: NDArray[np.float64] | None,
+) -> NDArray[np.float64] | None:
+    """독립 검증에서 기존 반사 필터보다 정확한 경우에만 압축된 누설 파형을 사용한다."""
+    if len(windows) < _MIN_WINDOWS or np.ptp([w.delay for w in windows]) > 1:
+        return None
+    width = rate // 2
+    history = len(reference) - len(mic)
+    train, holdout = windows[::2], windows[1::2]
+    delay = train[0].delay
+    first = max(0, delay - rate // 10)
+    last = min(history, delay + rate // 5)
+    played = np.stack(
+        [reference[w.start + history - last : w.start + history - first + width] for w in train]
+    ).astype(np.float64)
+    captured = np.stack([mic[w.start : w.start + width] for w in train]).astype(np.float64)
+    sparse, _, _ = _sparse_weights(played, captured, 0)
+    magnitude = np.abs(sparse)
+    peaks = np.flatnonzero(magnitude > 0.12 * magnitude.max())
+    if not len(peaks):
+        return None
+    # 반사음의 위치는 고정하고 그 주변의 계수와 단조로운 음량 변환만 번갈아 맞춘다.
+    # 훈련 행렬 크기는 녹음 길이와 무관하게 제한한다.
+    radius = min(5, max(1, rate // 4000))
+    offsets = np.unique(np.clip(peaks[:, None] + np.arange(-radius, radius + 1), 0, last - first))
+    step = max(1, (len(train) * width + 12287) // 12288)
+    samples = (np.array([w.start for w in train])[:, None] + np.arange(0, width, step)).ravel()
+    samples = samples[np.abs(mic[samples]) > 1 / 32768]
+    if len(samples) < 8 * len(offsets):
+        return None
+    design = reference[history + samples[:, None] - first - offsets].astype(np.float64)
+    target = mic[samples].astype(np.float64)
+    weights = sparse[offsets]
+    for _ in range(5):
+        fitted = design @ weights
+        curve = _compression_curve(fitted, target)
+        if curve is None:
+            return None
+        levels, output = curve
+        slope = np.interp(np.abs(fitted), levels, np.gradient(output, levels))
+        residual = target - np.sign(fitted) * np.interp(np.abs(fitted), levels, output)
+        gradient = design * slope[:, None]
+        gram = gradient.T @ gradient
+        gram.flat[:: len(gram) + 1] += 1e-5 * max(1e-9, float(np.trace(gram)) / len(gram))
+        try:
+            weights += np.linalg.solve(gram, gradient.T @ residual)
+        except np.linalg.LinAlgError:
+            return None
+    curve = _compression_curve(design @ weights, target)
+    if curve is None or np.sum(np.abs(weights)) > 3.2:
+        return None
+    levels, output = curve
+    # 큰 소리에서 실제 이득 감소가 확인돼야 한다. 선형 경로를 다시 보정하는 용도로 쓰지 않는다.
+    if output[-1] / levels[-1] >= 0.85 * output[2] / levels[2]:
+        return None
+    taps = np.zeros_like(sparse)
+    taps[offsets] = weights
+    raw = _predict(reference, taps, first, history, len(mic))
+    prediction = np.sign(raw) * np.interp(np.abs(raw), levels, output)
+    prediction = _extend_compression_curve(
+        mic, raw, prediction, levels[-1], output[-1], windows, width
+    )
+    for window in holdout:
+        span = slice(window.start, window.start + width)
+        observed = mic[span].astype(np.float64)
+        error = np.sum((observed - prediction[span]) ** 2)
+        power = np.sum(observed**2)
+        if power < 1e-9 or error > (1 - _MIN_EXPLAINED_POWER) * power:
+            return None
+        if linear is not None and error >= 0.5 * np.sum((observed - linear[span]) ** 2):
+            return None
+    return prediction
+
+
 def suppress_recording_echo(
     mic: NDArray[np.float32],
     reference: NDArray[np.float32],
@@ -616,7 +755,8 @@ def suppress_recording_echo(
             path = _validated_path(mic, reference, rate, windows, prior, width)
         else:
             path, path_reference = clock_path
-        if path is None and width == coarse_width:
+        clear: list[_Window] = []
+        if width == coarse_width and clock_path is None:
             # 강한 겹말이 전체 경로를 탈락시켰을 수 있다. 같은 지연에서 재생 차분이
             # 마이크 차분 에너지의 절반 이상을 설명하는 상위 절반의 창을 쓴다.
             # 새로 고른 창도 학습/검증에 나누며 모든 검증 창에 엄격한 잔차 한도를 적용한다.
@@ -624,27 +764,34 @@ def suppress_recording_echo(
             scores = sorted((w.correlation for w in windows), reverse=True)
             cutoff = max(0.5**0.5, scores[rank - 1])
             clear = [window for window in windows if window.correlation >= cutoff]
-            if _MIN_WINDOWS <= len(clear) < len(windows):
-                path = _validated_path(
-                    mic, reference, rate, clear, paths + (previous or []), width, strict=True
-                )
+            if path is None and _MIN_WINDOWS <= len(clear) < len(windows):
+                path = _validated_path(mic, reference, rate, clear, prior, width, strict=True)
             if path is None:
                 # 저음 겹말은 차분 상관이 높아도 원파형 에너지를 크게 바꾼다.
                 # 직접음이 확인된 창만 골라도 학습·검증 구간과 잔차 한도는 동일하다.
                 direct = _direct_replay_windows(mic, reference, windows, width)
                 if _MIN_WINDOWS <= len(direct) < len(windows) and direct != clear:
-                    path = _validated_path(
-                        mic, reference, rate, direct, paths + (previous or []), width, strict=True
-                    )
+                    path = _validated_path(mic, reference, rate, direct, prior, width, strict=True)
+        prediction = (
+            _predict(path_reference, path.taps, path.start_delay, history, len(mic))
+            if path is not None
+            else None
+        )
+        # 독립 검증에서 이미 30dB 이상 설명된 경로는 압축을 추가로 맞추지 않는다.
+        if clear and (path is None or path.validation_error > 0.001):
+            compressed = _compressed_replay(mic, reference, rate, clear, prediction)
+            if compressed is not None:
+                prediction = compressed
+                path = None
+        if prediction is None or (
+            confirm_from is not None
+            and not _replay_still_present(mic[confirm_from:], prediction[confirm_from:], rate)
+        ):
+            continue
         if path is not None:
-            prediction = _predict(path_reference, path.taps, path.start_delay, history, len(mic))
-            if confirm_from is not None and not _replay_still_present(
-                mic[confirm_from:], prediction[confirm_from:], rate
-            ):
-                continue
             paths.append(path)
-            predictions.append(prediction)
-    if not paths:
+        predictions.append(prediction)
+    if not predictions:
         return mic, False
     if previous is not None:
         previous[:] = paths

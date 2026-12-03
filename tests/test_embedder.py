@@ -1125,21 +1125,31 @@ class TestLoadModel:
         ):
             embedder._load_model()
 
-    def test_정상_모델_로드(self) -> None:
-        """sentence_transformers가 정상적으로 로드된다."""
-        embedder = _make_embedder(_make_config(device="cpu"))
-
-        mock_model = MagicMock()
+    @pytest.mark.parametrize(
+        ("requested", "available", "expected"),
+        [
+            ("cpu", True, "cpu"),
+            ("mps", True, "mps"),
+            ("mps", False, "cpu"),
+            ("mps:0", False, "cpu"),
+        ],
+    )
+    def test_임베딩_장치_선택(self, requested: str, available: bool, expected: str) -> None:
+        """가상 Mac처럼 MPS를 쓸 수 없을 때 CPU로 한 번 로드한다."""
+        embedder = _make_embedder(_make_config(device=requested))
         mock_st = MagicMock()
-        mock_st.SentenceTransformer.return_value = mock_model
+        torch = MagicMock()
+        torch.backends.mps.is_available.return_value = available
 
-        with patch.dict("sys.modules", {"sentence_transformers": mock_st}):
+        with patch.dict("sys.modules", {"sentence_transformers": mock_st, "torch": torch}):
             result = embedder._load_model()
 
-        assert result == mock_model
+        assert result is mock_st.SentenceTransformer.return_value
+        if requested == "cpu":
+            torch.backends.mps.is_available.assert_not_called()
         mock_st.SentenceTransformer.assert_called_once_with(
             "intfloat/multilingual-e5-small",
-            device="cpu",
+            device=expected,
         )
 
 

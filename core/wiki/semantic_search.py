@@ -243,15 +243,17 @@ def _make_default_embed_query(
     async def _embed(query: str) -> list[float]:
         import unicodedata
 
-        from core.model_manager import await_native_inference, get_model_manager
+        from core.model_manager import (
+            await_native_inference,
+            get_model_manager,
+            load_embedding_model,
+        )
 
         emb = config.embedding
         manager = model_manager or get_model_manager()
 
         def _load() -> Any:
-            from sentence_transformers import SentenceTransformer
-
-            return SentenceTransformer(emb.model_name, device=emb.device)
+            return load_embedding_model(emb.model_name, emb.device)
 
         def _encode(model: Any) -> list[float]:
             prefixed = unicodedata.normalize("NFC", f"{emb.query_prefix}{query}")

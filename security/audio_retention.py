@@ -29,6 +29,7 @@ from core.quarantine import (
     _verify_lexical_directory_identity,
     move_to_quarantine_exact,
 )
+from core.recording_recovery import expired_recording_parts
 
 logger = logging.getLogger(__name__)
 AUDIO_RETENTION_DAYS = 45
@@ -358,6 +359,67 @@ def _finish_one(queue: JobQueue, roots: _Roots, job: Job, result: AudioRetention
     return False
 
 
+def remove_verified_recording(path: Path, status: os.stat_result) -> int | None:
+    """검증한 구간 원본을 격리한 뒤 동일 파일을 재확인하고 제거한다."""
+    parent = path.parent.stat()
+    if path.lstat().st_ctime_ns != status.st_ctime_ns:
+        raise OSError("확인한 원본이 변경되었습니다.")
+    return _remove_claimed_file(
+        _AudioEntry(
+            path=str(path),
+            parent_inode=(parent.st_dev, parent.st_ino),
+            identity=_identity(status),
+            token=uuid.uuid4().hex,
+        )
+    )
+
+
+def _expire_interrupted_recordings(
+    config: AppConfig,
+    roots: _Roots,
+    cutoff: datetime,
+    protected: set[str],
+    result: AudioRetentionResult,
+) -> None:
+    """새 캡처가 종료 때 소유권을 확인한 임시 구간만 기존 45일 정책으로 정리한다."""
+    base = lexical_root_no_symlinks(Path(config.paths.base_dir))
+    folder = lexical_root_no_symlinks(base / config.paths.recordings_temp_dir)
+    location = Path(_path_key(folder))
+    if base not in folder.parents or any(
+        location.is_relative_to(Path(_path_key(root)))
+        or Path(_path_key(root)).is_relative_to(location)
+        for root in (roots.inputs, roots.outputs, roots.checkpoints)
+    ):
+        raise ValueError("임시 녹음 경로가 저장소 외부이거나 다른 보관 폴더와 겹칩니다.")
+    # 정상 게시된 회의는 WAV가 남지 않는다. 남은 원본의 저널만 연다.
+    manifests = {
+        path.with_name(re.sub(r"_part_[0-9a-f]{32}$", "", path.stem) + ".parts.json")
+        for path in folder.glob("*.wav")
+        if not path.name.startswith(".")
+    }
+    for manifest in manifests:
+        if not config.lifecycle.audio_retention_enabled:
+            return
+        if not manifest.is_file() or manifest.is_symlink():
+            continue
+        try:
+            with expired_recording_parts(manifest, cutoff) as files:
+                for path, status in files.items():
+                    if not config.lifecycle.audio_retention_enabled:
+                        return
+                    if _path_key(path) in protected:
+                        continue
+                    freed = remove_verified_recording(path, status)
+                    if freed is not None:
+                        result.deleted_files += 1
+                        result.bytes_freed += freed
+        except BlockingIOError:
+            continue
+        except (OSError, ValueError, QuarantineError):
+            result.errors += 1
+            logger.warning("중단 녹음의 소유권을 확인할 수 없어 만료 처리를 보류했습니다.")
+
+
 def _expire_meeting(
     queue: JobQueue, roots: _Roots, job: Job, now: datetime, result: AudioRetentionResult
 ) -> bool:
@@ -391,8 +453,19 @@ async def expire_recording_audio(
     except (OSError, QuarantineError) as exc:
         result.errors += 1
         logger.warning(f"짧은 녹음 보관 폴더 확인 실패: {exc}")
+    jobs = await queue.get_all_jobs()
+    protected = {_path_key(Path(job.audio_path)) for job in jobs if job.audio_path}
+    try:
+        await finish_started_write(
+            asyncio.to_thread(
+                _expire_interrupted_recordings, config, roots, cutoff, protected, result
+            )
+        )
+    except (ValueError, OSError, JobQueueError, QuarantineError):
+        result.errors += 1
+        logger.warning("임시 녹음 보관 폴더 확인에 실패했습니다.")
     pending = []
-    for job in await queue.get_all_jobs():
+    for job in jobs:
         if not config.lifecycle.audio_retention_enabled:
             return result
         if job.audio_expired_at and not job.audio_retention_pending:

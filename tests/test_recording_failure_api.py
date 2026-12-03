@@ -225,6 +225,8 @@ def test_status_preserves_safe_failure_and_late_stop_does_not_claim_discard(
     recorder = AudioRecorder(config=AppConfig(paths=PathsConfig(base_dir=str(tmp_path))))
     partial = tmp_path / "capture.wav"
     partial.write_bytes(b"partial")
+    notice = MagicMock()
+    recorder.on_capture_failure(notice)
     failure = recorder._remember_recording_error("capture", [partial])
     with TestClient(_api(recorder)) as client:
         for _ in range(2):
@@ -233,11 +235,34 @@ def test_status_preserves_safe_failure_and_late_stop_does_not_claim_discard(
             assert response.json()["state"] == "idle"
             assert response.json()["last_error"] == failure
             assert str(tmp_path) not in response.text
-        response = client.post("/api/recording/stop")
-        assert response.status_code == 500
-        assert "폐기" not in response.text
-        assert "discarded" not in response.json()
+        for body in ({}, {"meeting_id": "capture"}):
+            response = client.post("/api/recording/stop", json=body)
+            assert response.status_code == 409
+            assert response.json() == {"detail": failure["error"], "recording_error": failure}
+            assert str(tmp_path) not in response.text
+        stale = client.post("/api/recording/stop", json={"meeting_id": "different"})
+        assert stale.status_code == 409
+        assert "recording_error" not in stale.json()
         assert client.get("/api/recording/status").json()["last_error"] == failure
+    notice.assert_called_once()
+
+
+def test_stop_detecting_dead_capture_before_watchdog_shares_one_failure(tmp_path: Path) -> None:
+    recorder = AudioRecorder(config=AppConfig(paths=PathsConfig(base_dir=str(tmp_path))))
+    source = _capture(recorder, 1, b"\x00\x20")
+    recorder._process.returncode = 2
+    recorder._broadcast_event = AsyncMock()
+    notice = MagicMock()
+    recorder.on_capture_failure(notice)
+    with TestClient(_api(recorder)) as client:
+        reply = client.post("/api/recording/stop", json={"meeting_id": source.stem})
+        status = client.get("/api/recording/status").json()
+    assert reply.status_code == 409
+    failure = reply.json()["recording_error"]
+    assert status["state"] == "idle" and status["last_error"] == failure
+    assert source.is_file() and failure["exit_code"] == 2
+    notice.assert_called_once()
+    recorder._broadcast_event.assert_awaited_once_with("recording_error", failure)
 
 
 def test_status_returns_startup_diagnostics_without_raw_device_details(tmp_path: Path) -> None:
@@ -258,6 +283,34 @@ def test_status_returns_startup_diagnostics_without_raw_device_details(tmp_path:
     assert result.status_code == 200
     assert result.json()["last_error"] == {**failure, **diagnosis}
     assert str(tmp_path) not in result.text
+
+
+def test_status_keeps_recovery_state_channel_and_gap_times(tmp_path: Path, monkeypatch) -> None:
+    recorder = AudioRecorder(config=AppConfig(paths=PathsConfig(base_dir=str(tmp_path))))
+    gaps = [{"start_seconds": 187.25, "end_seconds": 189.75}]
+    failure = recorder._remember_recording_error("older", [])
+    status = {
+        "state": "recovering",
+        "is_recording": True,
+        "quiet_channel": "system",
+        "gaps": gaps,
+        "last_error": {**failure, "gaps": gaps},
+        "last_stop": {
+            "ended_at": "2026-12-03T01:00:00Z",
+            "saved": True,
+            "discarded": False,
+            "reason": "",
+            "files": ["older.wav"],
+            "expected_files": 1,
+            "gaps": gaps,
+        },
+    }
+    monkeypatch.setattr(recorder, "get_status", lambda: status)
+    with TestClient(_api(recorder)) as client:
+        data = client.get("/api/recording/status").json()
+    assert data["state"] == "recovering" and data["is_recording"]
+    assert data["quiet_channel"] == "system"
+    assert data["gaps"] == data["last_stop"]["gaps"] == data["last_error"]["gaps"] == gaps
 
 
 def test_capture_error_http_response_does_not_expose_internal_path(tmp_path: Path) -> None:

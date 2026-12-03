@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -537,7 +538,7 @@ async def test_status_survives_process_reload_and_corrupt_or_symlink_state_is_bl
     assert target.read_text() == '{"status":"empty"}'
 
 
-@pytest.mark.parametrize("version", [1, 2, 3])
+@pytest.mark.parametrize("version", [1, 2, 3, 4])
 async def test_completed_journal_replay_is_idempotent(env: Any, version: int) -> None:
     """게시·색인 완료 후 DB 완료 전 종료된 작업은 추론 없이 완료를 회복한다."""
     await env.pipeline.retry_mic(env.audio, env.mid, stt_model=env.config.stt.model_name)
@@ -623,7 +624,7 @@ async def test_one_of_four_missing_is_partial_before_remote_stt(
             )
         state = json.loads((env.cp / "mic_transcription.json").read_text())
         assert state["status"] == "partial" and state["uncovered_intervals"] == [[20.0, 23.0]]
-        assert state["version"] == 3 and not events
+        assert state["version"] == 4 and not events
         return TranscriptResult([TranscriptSegment("상대 발화", 20, 23)], "상대", "ko", str(path))
 
     async def notify(event: dict[str, Any]) -> None:
@@ -784,6 +785,69 @@ def test_edge_probe_abstains_on_repetitions_and_small_text_disagreements(
     assert not verified_mic_caption_edges([[2, 4]], cues, [TranscriptSegment(probe, 2.1, 3.7)])
 
 
+@pytest.mark.parametrize(
+    ("speech", "left", "right"),
+    [
+        (((9.54, 10.43), (10.592, 11.84), (11.88, 12.34), (12.704, 14.18)), 10.88, 12.83),
+        (((4.704, 6.26), (6.28, 6.848), (6.88, 7.2), (7.424, 8.3), (8.48, 9.56)), 6.25, 8.35),
+    ],
+)
+def test_caption_timestamp_drift_needs_new_words_even_when_edges_total_one_second(
+    env: Any, speech: Any, left: float, right: float
+) -> None:
+    """한쪽 꼬리와 다음 문장 첫 어절이 길어도 동일 음성의 본문 유무로 구별한다."""
+    settings = env.config.recording.split_track_processing
+    decode = ((speech[0][0], speech[-1][1]),)
+    track = PreparedRecordingTrack(env.audio, decode[0], -24, decode, speech)
+    rows = [
+        {"start": speech[0][0], "end": left, "text": "자료를 먼저 볼게요."},
+        {"start": right, "end": speech[-1][1], "text": "그럼 다음 안건입니다."},
+    ]
+    for padded in (False, True):
+        assert not uncovered_mic_speech(
+            speech, rows, settings, include_boundary_audio=padded, decode_intervals=decode
+        )
+    candidates = mic_caption_edge_candidates(track, rows, settings)
+    assert len(candidates) == 1
+    start, end = candidates[0]
+    assert left <= start < end <= right
+    phrase = "두 명을 추가로 배정하겠습니다."
+    heard = [TranscriptSegment(phrase, start, end)]
+    assert verified_mic_caption_edges(candidates, rows, heard) == candidates
+    rows[1]["original_text"] = phrase + " " + str(rows[1]["text"])
+    assert verified_mic_caption_edges(candidates, rows, heard) == []
+
+
+def test_narrow_timestamp_margin_keeps_gap_that_will_not_be_rechecked(env: Any) -> None:
+    settings = env.config.recording.split_track_processing.model_copy(
+        update={"transcript_time_tolerance_seconds": 0.04}
+    )
+    rows = [
+        {"start": 0, "end": 2.0, "text": "일정을 볼게요."},
+        {"start": 4.0, "end": 5.0, "text": "확인했어요."},
+    ]
+    speech = ((1.0, 2.0), (2.1, 3.3))
+    decode = ((0.8, 3.6),)
+    track = PreparedRecordingTrack(env.audio, decode[0], -24, decode, speech)
+    assert not mic_caption_edge_candidates(track, rows, settings)
+    assert uncovered_mic_speech(speech, rows, settings, decode_intervals=decode) == [[2.1, 3.3]]
+
+
+def test_only_a_continuous_boundary_syllable_can_complete_review_evidence(env: Any) -> None:
+    settings = env.config.recording.split_track_processing
+    rows = [
+        {"start": 0, "end": 2.0, "text": "일정을 볼게요."},
+        {"start": 3.2, "end": 4.0, "text": "확인했어요."},
+    ]
+    track = PreparedRecordingTrack(env.audio, (0, 4), -24, ((0, 4),), ((1.5, 2.8),))
+    assert mic_caption_edge_candidates(track, rows, settings) == [[2.0, 2.8]]
+    # 동일한 총 음성 길이도 자막 경계 앞에서 끊기면 공백 길이를 늘리지 않는다.
+    separate = replace(track, review_speech_intervals=((1.4, 1.9), (2.0, 2.8)))
+    assert not mic_caption_edge_candidates(separate, rows, settings)
+    too_short = replace(track, review_speech_intervals=((0, 2.5),))
+    assert not mic_caption_edge_candidates(too_short, rows, settings)
+
+
 def test_edge_probe_ignores_unlocalized_or_uncertain_recognition() -> None:
     cues = [{"start": 0, "end": 2, "text": "안녕하세요."}, {"start": 4, "end": 6, "text": "네."}]
     words = "새로운 회의 일정을 잡겠습니다."
@@ -901,8 +965,8 @@ async def test_mic_retry_decodes_gaps_that_were_grouped_with_an_existing_edit(
     assert env.audio.read_bytes() == original_audio
     state = (await request(env, "GET", "mic-transcription")).json()
     journal = json.loads((env.cp / "mic_retry.json").read_text())
-    assert journal["version"] == 3 and journal["review_speech_intervals"] == [[1, 8], [15, 17]]
-    assert json.loads((env.cp / "mic_transcription.json").read_text())["version"] == 3
+    assert journal["version"] == 4 and journal["review_speech_intervals"] == [[1, 8], [15, 17]]
+    assert json.loads((env.cp / "mic_transcription.json").read_text())["version"] == 4
     if recognized:
         assert state["status"] == "complete" and state["added_utterances"] == 2
         env.reindex.assert_awaited_once()
@@ -1150,7 +1214,7 @@ async def test_old_report_recheck_is_local_idempotent_and_survives_restart(
     )
     assert first.status_code == repeat.status_code == 200
     assert calls == ["channel-0.wav"], first.text
-    assert json.loads(path.read_text())["version"] == 3
+    assert json.loads(path.read_text())["version"] == 4
     assert [p.read_bytes() for p in (env.source, minutes, env.audio)] == original
     env.pipeline._transcribe_wav.assert_not_awaited()
     env.reindex.assert_not_awaited()
