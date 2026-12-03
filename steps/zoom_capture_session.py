@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
+import os
 import time
 import uuid
 from collections import deque
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from core.recording_recovery import (
     RecordingPart,
     acquire_recording_lock,
     recording_part_seconds,
     save_recording_parts,
+    seal_recording_files,
 )
 
 
@@ -59,19 +63,41 @@ class ZoomCaptureSession:
         self.manifest = path.with_suffix(".parts.json")
         self.lock = acquire_recording_lock(self.manifest)
         self.parts = [RecordingPart(path, 0.0)]
+        self._opened: dict[Path, BinaryIO] = {}
         self.origin: float | None = None
         self.gaps: list[dict[str, float]] = []
         self._last_end = 0.0
         try:
             if self.manifest.exists() or self.manifest.is_symlink():
                 raise FileExistsError("같은 이름의 복구 기록이 있습니다.")
-            self._save()
+            save_recording_parts(
+                self.manifest, self.parts, lock=self.lock, recorded_at=datetime.now(UTC)
+            )
         except BaseException:
             self.lock.close()
             raise
 
     def _save(self) -> None:
         save_recording_parts(self.manifest, self.parts, lock=self.lock)
+
+    def remember_file(self, path: Path) -> None:
+        """헬퍼가 첫 프레임을 확인하고 아직 배타 잠금 중인 파일만 만료 후보로 추적한다."""
+        try:
+            source = open(
+                path,
+                "rb",
+                opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK),
+            )
+        except OSError:
+            return
+        try:
+            fcntl.flock(source, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            self._opened[path] = source
+            return
+        except OSError:
+            pass
+        source.close()
 
     def record_failure(self, failure: dict[str, Any]) -> None:
         if self.parts[-1].failure is None:
@@ -126,5 +152,11 @@ class ZoomCaptureSession:
             if len(self.parts) == 1 and not self.parts[0].path.exists():
                 with contextlib.suppress(OSError):
                     self.manifest.unlink()
+            elif self._opened:
+                with contextlib.suppress(OSError):
+                    seal_recording_files(self.manifest, self._opened)
         finally:
+            for source in self._opened.values():
+                source.close()
+            self._opened.clear()
             self.lock.close()

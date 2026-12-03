@@ -16,7 +16,7 @@ import uuid
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -210,7 +210,11 @@ def _check_identity(data: dict[str, Any], path: Path, status: os.stat_result) ->
 
 
 def save_recording_parts(
-    manifest: Path, parts: Sequence[RecordingPart], *, lock: BinaryIO | None = None
+    manifest: Path,
+    parts: Sequence[RecordingPart],
+    *,
+    lock: BinaryIO | None = None,
+    recorded_at: datetime | None = None,
 ) -> None:
     """각 녹음 시작 전과 첫 프레임·중단 확인 후 같은 저널을 갱신한다."""
     with nullcontext(lock) if lock is not None else acquire_recording_lock(manifest):
@@ -240,12 +244,89 @@ def save_recording_parts(
             ):
                 raise OSError("기존 녹음 복구 기록을 교체할 수 없습니다.")
             data["sources"] = old.get("sources", {})
+            if "retention" in old:
+                data["retention"] = old["retention"]
+        elif recorded_at is not None and recorded_at.tzinfo is not None:
+            # 새 캡처가 만든 저널에만 기준 시각을 부여한다. 구버전 WAV 발견은 제외한다.
+            parent = manifest.parent.stat()
+            data["retention"] = {
+                "recorded_at": recorded_at.astimezone(UTC).isoformat(),
+                "parent": [parent.st_dev, parent.st_ino],
+                "files": {},
+            }
         # 진행 중에는 크기와 시각이 계속 바뀌므로 파일 자체만 식별한다.
         for part in parts:
             if part.confirmed and part.path.exists():
                 identity = _check_identity(data, part.path, part.path.lstat())
                 data.setdefault("sources", {}).setdefault(part.path.name, identity[:2])
         atomic_write_json(manifest, data, backup=False)
+
+
+def seal_recording_files(manifest: Path, opened: dict[Path, BinaryIO]) -> None:
+    """세션 잠금을 반납하기 전, 첫 프레임 때 열어 둔 원본의 최종 지문만 확정한다."""
+    data = _read_json(manifest)
+    receipt = data.get("retention")
+    if not isinstance(receipt, dict):
+        return
+    fingerprints = {}
+    for part in _parts(manifest, data):
+        original = opened.get(part.path)
+        if original is None:
+            continue
+        try:
+            with _open_file(part.path) as source:
+                status = os.fstat(source.fileno())
+                if os.path.samestat(status, os.fstat(original.fileno())) and _pcm_size(source)[1]:
+                    fingerprints[part.path.name] = _check_identity(data, part.path, status)
+        except OSError:
+            continue
+    if fingerprints:
+        receipt["files"] = fingerprints
+        atomic_write_json(manifest, data, backup=False)
+
+
+@contextmanager
+def expired_recording_parts(
+    manifest: Path, cutoff: datetime
+) -> Iterator[dict[Path, os.stat_result]]:
+    """삭제가 끝날 때까지 회의 잠금과 모든 대상 WAV 잠금을 함께 유지한다."""
+    with acquire_recording_lock(manifest), ExitStack() as stack:
+        data = _read_json(manifest)
+        receipt = data.get("retention")
+        parent = manifest.parent.stat()
+        if not isinstance(receipt, dict) or receipt.get("parent") != [
+            parent.st_dev,
+            parent.st_ino,
+        ]:
+            yield {}
+            return
+        recorded_at = datetime.fromisoformat(str(receipt.get("recorded_at")))
+        files = receipt.get("files")
+        if recorded_at.tzinfo is None or recorded_at > cutoff or not isinstance(files, dict):
+            yield {}
+            return
+        verified = {}
+        parts = _parts(manifest, data)
+        resumed_name = re.escape(parts[0].path.stem) + r"_part_[0-9a-f]{32}\.wav"
+        for part in parts:
+            path = part.path
+            if path.name not in files or path.name.startswith("."):
+                continue
+            if path != parts[0].path and not re.fullmatch(resumed_name, path.name):
+                continue
+            try:
+                source = stack.enter_context(_open_file(path))
+                status = os.fstat(source.fileno())
+                if (
+                    files[path.name] == _check_identity(data, path, status)
+                    and _pcm_size(source)[1]
+                ):
+                    verified[path] = status
+            except BlockingIOError:
+                raise
+            except OSError:
+                continue
+        yield verified
 
 
 def pending_recording_manifests(temp_dir: Path) -> list[Path]:
@@ -429,22 +510,11 @@ def _result(target: Path, metadata: dict[str, Any]) -> RecoveredRecording:
 
 def _remove_saved_parts(sources: list[_AudioPart]) -> None:
     # 보관 기한 처리와 같은 이중 확인으로 게시 직후 다른 파일로 바뀐 원본을 보호한다.
-    from security.audio_retention import _AudioEntry, _identity, _remove_claimed_file
+    from security.audio_retention import remove_verified_recording
 
     for source in sources:
-        path = source.part.path
         try:
-            parent = path.parent.stat()
-            if path.lstat().st_ctime_ns != source.identity.st_ctime_ns:
-                raise OSError("게시 후 원본이 변경되었습니다.")
-            _remove_claimed_file(
-                _AudioEntry(
-                    path=str(path),
-                    parent_inode=(parent.st_dev, parent.st_ino),
-                    identity=_identity(source.identity),
-                    token=uuid.uuid4().hex,
-                )
-            )
+            remove_verified_recording(source.part.path, source.identity)
         except OSError:
             logger.warning("복구한 녹음의 중복 원본을 확인할 수 없어 보존했습니다.")
 

@@ -81,3 +81,26 @@ def test_recover_once_and_show_only_time_ranges(tmp_path: Path, seconds: int, sh
         other.write_text(json.dumps({"version": 1, "gaps": expected}))
         sidecar.symlink_to(other)
         assert client.get(detail).json()["recording_gaps"] == []
+
+
+def test_legacy_partial_can_be_saved_from_first_listing(tmp_path: Path) -> None:
+    app = _make_test_app(tmp_path)
+    with TestClient(app) as client:
+        folder = app.state.config.paths.resolved_recordings_temp_dir
+        folder.mkdir(parents=True, exist_ok=True)
+        empty = folder / "meeting_20261202_182900.wav"
+        empty.write_bytes(_wav_header(16000, 0))
+        assert client.get(URL).json() == []
+        original = folder / "meeting_20261125_160137.wav"
+        original.write_bytes(_wav_header(16000, 0) + b"\x01" * 64000)
+        (item,) = client.get(URL).json()
+        assert item["name"] == original.stem
+        assert client.get(URL).json() == [item]
+        result = client.post(f"{URL}/{item['id']}")
+        assert result.status_code == 200
+        assert result.json()["gaps"] == []
+        saved = app.state.config.paths.short_recordings_dir / result.json()["name"]
+        with wave.open(str(saved)) as wav:
+            assert wav.readframes(wav.getnframes()) == b"\x01" * 64000
+        assert empty.exists()
+        assert client.get(URL).json() == []

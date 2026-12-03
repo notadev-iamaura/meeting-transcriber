@@ -1473,6 +1473,8 @@ class AudioRecorder:
                 raise CaptureStartError("녹음 재개를 취소했습니다.", "startup")
             timeout = min(10, timeout)
         await self._launch_capture(cmd, True, True, timeout)
+        if self._zoom_capture is not None:
+            self._zoom_capture.remember_file(output)
 
     async def _launch_capture(
         self, cmd: list[str], split_meter: bool, native_capture: bool, timeout: float = 4.0
