@@ -496,3 +496,34 @@ def test_mp3_decoder_padding_at_cutoff(
     )
     assert result.status is status
     assert result.duration_seconds == pytest.approx(float(duration))
+
+
+@pytest.mark.parametrize(
+    ("encoder", "delay", "decoded", "expected"),
+    [
+        (b"Lavc63.24", 47, 480513, 479984),
+        (b"Lavc63.24", 47, 479984, 479984),  # 이미 보정한 디코더
+        (b"Lavc63.24", 576, 479984, 479984),
+        (b"Lavc63.01", 47, 480513, 480513),
+        (b"Lavc63.24", 47, 480500, 480500),  # 불일치하는 프레임 수
+    ],
+)
+def test_mp3_encoder_delay_requires_matching_header(
+    encoder: bytes, delay: int, decoded: int, expected: int
+) -> None:
+    """같은 PCM의 9.0.2와 9.1 헤더를 대조한다. ID3 안의 유사 태그는 무시한다."""
+    from io import BytesIO
+
+    from core.audio_quality import _lavc_gapless_frames
+
+    tag = bytearray(144)
+    tag[:4] = b"Info"
+    tag[4:8] = (15).to_bytes(4, "big")
+    tag[8:12] = (836).to_bytes(4, "big")
+    tag[120:129] = encoder
+    tag[141:144] = (delay * 4096 + 976).to_bytes(3, "big")
+    frame = b"\xff\xf3\x88\xc4" + bytes(9) + tag
+    prefix = b"ID3\x04\0\0\0\0\0\x04Info"
+    assert _lavc_gapless_frames(BytesIO(prefix + frame), decoded) == expected
+    assert _lavc_gapless_frames(BytesIO(frame), decoded) == expected
+    assert _lavc_gapless_frames(BytesIO(frame[:-1]), decoded) == decoded

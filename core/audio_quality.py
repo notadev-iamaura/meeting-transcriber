@@ -21,7 +21,7 @@ from enum import Enum
 from fractions import Fraction
 from pathlib import Path
 from threading import Lock
-from typing import TypeAlias
+from typing import BinaryIO, TypeAlias
 
 logger = logging.getLogger(__name__)
 
@@ -718,17 +718,60 @@ def _classify_process_failure(
     return default
 
 
+def _lavc_gapless_frames(source: BinaryIO, decoded_frames: int) -> int:
+    """FFmpeg 9.1과 LAME 4.0 조합에서 누락된 시작 지연만 길이 판정에 반영한다.
+
+    동일 PCM을 인코딩하면 Xing 지연이 576에서 47로 줄고 앞에 529샘플이
+    남는다. 버전·레이아웃·프레임 수·지연이 모두 일치해야 보정한다.
+    실제 파일과 전사 입력은 자르지 않는다.
+    """
+    header = source.read(10)
+    if header.startswith(b"ID3"):
+        if len(header) != 10 or any(b & 0x80 for b in header[6:]):
+            return decoded_frames
+        size = 0
+        for byte in header[6:]:
+            size = (size << 7) | byte
+        source.seek(10 + size)
+    else:
+        source.seek(0)
+    frame = source.read(4)
+    # CRC 없는 MPEG Layer III. 첫 프레임의 side information 뒤에서만 찾는다.
+    if len(frame) != 4 or frame[0] != 0xFF or frame[1] not in (0xFB, 0xF3, 0xE3):
+        return decoded_frames
+    mpeg1 = frame[1] == 0xFB
+    mono = frame[3] >> 6 == 3
+    side_bytes = (17 if mono else 32) if mpeg1 else (9 if mono else 17)
+    source.read(side_bytes)
+    tag = source.read(144)
+    if (
+        len(tag) != 144
+        or tag[:4] not in (b"Info", b"Xing")
+        or int.from_bytes(tag[4:8], "big") != 15
+        or tag[120:129] != b"Lavc63.24"
+    ):
+        return decoded_frames
+    frames = int.from_bytes(tag[8:12], "big") * (1152 if mpeg1 else 576)
+    delay, padding = divmod(int.from_bytes(tag[141:144], "big"), 4096)
+    if delay == 47 and padding >= 529 and frames - delay - padding == decoded_frames > 529:
+        return decoded_frames - 529
+    return decoded_frames
+
+
 def _mp3_playback_limit(path: Path, measured: float) -> float:
-    """MP3의 gapless 길이를 확인할 수 없으면 기존 probe와 전체 디코드 판정을 유지한다."""
+    """MP3 재생 길이를 확인할 수 없으면 기존 probe와 전체 디코드 판정을 유지한다."""
     try:
         import soundfile as sf
 
-        with sf.SoundFile(str(path)) as stream:
-            if stream.format == "MP3" and stream.frames > 0 and stream.samplerate > 0:
-                return min(measured, int(stream.frames) / int(stream.samplerate))
+        with path.open("rb") as source:
+            with sf.SoundFile(source) as stream:
+                if stream.format != "MP3" or stream.frames <= 0 or stream.samplerate <= 0:
+                    return measured
+                frames, rate = int(stream.frames), int(stream.samplerate)
+            source.seek(0)
+            return min(measured, _lavc_gapless_frames(source, frames) / rate)
     except (ImportError, OSError, RuntimeError, ValueError):
-        pass
-    return measured
+        return measured
 
 
 def _measure_duration_seconds(audio_path: Path) -> float:
