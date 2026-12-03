@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import threading
 import wave
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,7 +13,10 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
 
+from api.routers.recording import router
 from config import AppConfig, PathsConfig
 from core.recording_recovery import _wav_header, load_recording_parts, pending_recording_manifests
 from core.zoom_topic import ZoomTopicObservation
@@ -29,10 +33,16 @@ if mode != "waiting":
     print("frame:160\nlavfi.astats.1.RMS_level=-20\nlavfi.astats.2.RMS_level=-18", flush=True)
 while True:
     if pathlib.Path(gate).exists():
+        if mode == "bare":
+            os._exit(2)
         stage = "wav_write" if mode == "disk" else "input_layout"
         code = 1 if mode == "permission" else 7
-        print('capture-failure={"stage":"%s","error_domain":"RecapCapture","error_code":%s}' %
-              (stage, code), file=sys.stderr, flush=True)
+        domain = "RecapCapture"
+        if mode in ("os-denied", "device-gone"):
+            domain = "NSOSStatusErrorDomain"
+            code = -10847 if mode == "os-denied" else int.from_bytes(b"!dev", "big")
+        print('capture-failure={"stage":"%s","error_domain":"%s","error_code":%s}' %
+              (stage, domain, code), file=sys.stderr, flush=True)
         os._exit(2)
     if select.select([sys.stdin], [], [], .01)[0]:
         sys.stdin.buffer.read(1)
@@ -108,12 +118,14 @@ async def test_resume_preserves_both_channels_and_publishes_one_timeline(call: A
     call.fail(1)
     await _until(lambda: len(rec.get_status()["gaps"]) == 1)
     assert rec.is_recording and rec._max_duration_task is guard
+    live_gaps = rec.get_status()["gaps"]
     assert rec.get_status()["meeting_id"] == "meeting" and not rec.get_status()["last_error"]
     assert call.verify.await_count == 2
     assert not pending_recording_manifests(rec._temp_dir)
     result, outcome = await rec.stop_recording_with_outcome()
     assert result and outcome and result.short_recording == short and outcome["saved"]
     assert outcome["gaps"] == result.gaps == rec.get_status()["last_stop"]["gaps"]
+    assert live_gaps == result.gaps
     metadata = json.loads(result.file_path.with_suffix(".recovery.json").read_text())
     assert metadata["gaps"] == result.gaps
     assert metadata["parts"][0]["failure"]["error_code"] == 7
@@ -130,7 +142,38 @@ async def test_resume_preserves_both_channels_and_publishes_one_timeline(call: A
     assert any(entry.args[1].get("state") == "recovering" for entry in call.event.await_args_list)
 
 
-@pytest.mark.parametrize("mode", ["permission", "disk"])
+async def test_cancel_during_merge_still_publishes_one_outcome_and_one_callback(
+    call: Any, monkeypatch: pytest.MonkeyPatch
+):
+    from core.recording_recovery import merge_recording_parts
+
+    await call.start()
+    call.fail(1)
+    await _until(lambda: bool(call.rec.get_status()["gaps"]))
+    entered, release = threading.Event(), threading.Event()
+
+    def pause_merge(*args, **kwargs):
+        entered.set()
+        assert release.wait(4)
+        return merge_recording_parts(*args, **kwargs)
+
+    monkeypatch.setattr("steps.recorder.merge_recording_parts", pause_merge)
+    stop = asyncio.create_task(call.rec.stop_recording())
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        stop.cancel()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await stop
+    saved = call.rec.get_status()["last_stop"]
+    assert saved["saved"] and len(saved["files"]) == 1
+    assert await call.rec.stop_recording_with_outcome() == (None, saved)
+    call.complete.assert_awaited_once()
+    assert sum(item.args[0] == "recording_stopped" for item in call.event.await_args_list) == 1
+
+
+@pytest.mark.parametrize("mode", ["permission", "os-denied", "disk"])
 async def test_permanent_failure_preserves_last_part_and_skips_restart(call: Any, mode: str):
     call.modes[1] = mode
     await call.start()
@@ -143,6 +186,8 @@ async def test_permanent_failure_preserves_last_part_and_skips_restart(call: Any
 
 
 async def test_repeated_interruptions_are_bounded_and_keep_all_sources(call: Any):
+    call.modes[1] = "device-gone"
+    call.modes[2] = "bare"
     await call.start()
     for index in (1, 2):
         call.fail(index)
@@ -255,3 +300,30 @@ def test_channel_advisory_requires_sustained_asymmetry_and_clears_on_return(mic,
     assert activity.quiet == quiet
     activity.observe(30.25, -35, -28)
     assert activity.quiet is None
+
+
+async def test_stop_during_reconnect_returns_original_event_once(call: Any) -> None:
+    app = FastAPI()
+    app.include_router(router, prefix="/api")
+    app.state.recorder = call.rec
+    call.modes[2] = "waiting"
+    await call.start()
+    call.fail(1)
+    await _until(lambda: len(call.paths) == 2 and call.paths[1].exists())
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://localhost"
+    ) as client:
+        assert (await client.get("/api/recording/status")).json()["state"] == "recovering"
+        stopped = await asyncio.wait_for(
+            client.post("/api/recording/stop", json={"meeting_id": "meeting"}), 4
+        )
+        status = (await client.get("/api/recording/status")).json()
+    assert stopped.status_code == 409
+    failure = stopped.json()["recording_error"]
+    assert status["state"] == "idle" and status["last_error"] == failure
+    assert failure["error_code"] == 7 and failure["exit_code"] == 2
+    assert "자동 재개를 취소" in failure["error"]
+    assert [
+        event.args[1] for event in call.event.await_args_list if event.args[0] == "recording_error"
+    ] == [failure]
+    assert all(path.is_file() for path in call.paths)

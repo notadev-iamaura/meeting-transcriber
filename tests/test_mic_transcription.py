@@ -818,6 +818,21 @@ def test_caption_timestamp_drift_needs_new_words_even_when_edges_total_one_secon
     assert verified_mic_caption_edges(candidates, rows, heard) == []
 
 
+def test_narrow_timestamp_margin_keeps_gap_that_will_not_be_rechecked(env: Any) -> None:
+    settings = env.config.recording.split_track_processing.model_copy(
+        update={"transcript_time_tolerance_seconds": 0.04}
+    )
+    rows = [
+        {"start": 0, "end": 2.0, "text": "일정을 볼게요."},
+        {"start": 4.0, "end": 5.0, "text": "확인했어요."},
+    ]
+    speech = ((1.0, 2.0), (2.1, 3.3))
+    decode = ((0.8, 3.6),)
+    track = PreparedRecordingTrack(env.audio, decode[0], -24, decode, speech)
+    assert not mic_caption_edge_candidates(track, rows, settings)
+    assert uncovered_mic_speech(speech, rows, settings, decode_intervals=decode) == [[2.1, 3.3]]
+
+
 def test_only_a_continuous_boundary_syllable_can_complete_review_evidence(env: Any) -> None:
     settings = env.config.recording.split_track_processing
     rows = [

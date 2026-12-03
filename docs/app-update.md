@@ -9,6 +9,8 @@
    python3 scripts/prepare_app_update.py
    ```
 
+   [2026.12.5](releases/2026-12-03-zoom-recording-recovery.md)부터 기존 앱의 에코 탐색 범위를 새 앱에서 1,000ms까지 늘리려면 위 명령에 `--extend-echo-delay`를 붙입니다. 옵션을 생략하면 기존에 지정한 값을 유지합니다.
+
    기존 앱이 다른 위치에 있거나 같은 이름의 앱이 두 개라면 사용할 앱을 지정합니다.
 
    ```bash

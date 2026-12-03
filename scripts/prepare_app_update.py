@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -100,12 +101,49 @@ def _select_runtime(configured: str, explicit: Path | None, app: Path) -> Path:
     raise ValueError("기존 Recap 환경의 Python 3.11 또는 3.12를 --python으로 지정해 주세요.")
 
 
+def _validate_update_config(project: Path, path: Path, extend_echo_delay: bool) -> None:
+    """기존 가상환경에서 새 버전의 스키마로 비공개 복사본을 검증한다."""
+    import yaml  # type: ignore[import-untyped]
+
+    sys.path.insert(0, str(project))
+    from config import AppConfig
+
+    original = path.read_bytes()
+    settings = yaml.safe_load(original) or {}
+    validated = AppConfig(**settings)
+    if (
+        not extend_echo_delay
+        or validated.recording.split_track_processing.echo_max_delay_ms >= 1000
+    ):
+        return
+
+    # 키를 생략한 설치는 이미 새 기본값을 쓴다. 기존 값이 더 작을 때만 그 스칼라를
+    # 교체해 주석, 줄바꿈, 다른 이름 공간의 동명 설정을 포함한 나머지 내용을 유지한다.
+    source = original.decode("utf-8")
+    node = yaml.compose(source, Loader=yaml.SafeLoader)
+    for key in ("recording", "split_track_processing", "echo_max_delay_ms"):
+        matches = [value for label, value in node.value if label.value == key]
+        if len(matches) != 1:
+            raise ValueError("에코 지연 설정 위치를 확인할 수 없습니다.")
+        node = matches[0]
+    updated = source[: node.start_mark.index] + "1000" + source[node.end_mark.index :]
+    recording = settings["recording"]
+    tracks = {**recording["split_track_processing"], "echo_max_delay_ms": 1000}
+    expected = {**settings, "recording": {**recording, "split_track_processing": tracks}}
+    actual = yaml.safe_load(updated)
+    if actual != expected:
+        raise ValueError("에코 지연 외의 설정이 변경되어 업데이트를 중단했습니다.")
+    AppConfig(**actual)
+    path.write_bytes(updated.encode("utf-8"))
+
+
 def prepare_update(
     *,
     project: Path,
     installed_app: Path,
     output_dir: Path | None = None,
     python: Path | None = None,
+    extend_echo_delay: bool = False,
 ) -> Path:
     project = project.resolve(strict=True)
     version = (project / "VERSION").read_text(encoding="ascii").strip()
@@ -129,26 +167,6 @@ def prepare_update(
     config = _bundle_file(app, BUNDLED_PROJECT_RELATIVE_PATH + "/config.yaml")
     launcher = metadata["launcher"]
     runtime = _select_runtime(launcher["python_executable"], python, app)
-    # 새 릴리스 스키마로 기존 설정을 읽되 모델 및 서버는 시작하지 않는다.
-    check_config = subprocess.run(
-        [
-            str(runtime),
-            "-I",
-            "-B",
-            "-c",
-            "import sys, yaml; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
-            "from config import AppConfig; AppConfig(**(yaml.safe_load(Path(sys.argv[2]).read_bytes()) or {}))",
-            str(project),
-            str(config),
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        timeout=30,
-    )
-    if check_config.returncode:
-        raise ValueError(
-            "새 Recap 버전에서 기존 설정을 읽을 수 없어 업데이트 준비를 중단했습니다."
-        )
     destination = (output_dir or Path.cwd() / f"Recap-Update-{version}").expanduser().resolve()
     if any(parent.suffix == ".app" for parent in (destination, *destination.parents)):
         raise ValueError("출력은 기존 앱 밖의 새 폴더를 지정해 주세요.")
@@ -159,17 +177,43 @@ def prepare_update(
             raise ValueError("출력은 번들에 복사할 소스 디렉토리 밖에 지정해 주세요.")
     destination.mkdir(mode=0o700, parents=True, exist_ok=False)
     try:
-        built = build_launcher_app(
-            output_dir=destination,
-            project_dir=project,
-            python_executable=runtime,
-            bundle_id=info["CFBundleIdentifier"],
-            host=launcher["host"],
-            port=launcher["port"],
-            version=version,
-            bundle_source=True,
-            preserve_config=config,
-        )
+        with TemporaryDirectory(prefix="recap-update-") as folder:
+            staged = Path(folder) / "config.yaml"
+            staged.write_bytes(config.read_bytes())
+            staged.chmod(0o600)
+            check_config = subprocess.run(
+                [
+                    str(runtime),
+                    "-I",
+                    "-B",
+                    "-c",
+                    "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
+                    "from scripts.prepare_app_update import _validate_update_config; "
+                    "_validate_update_config(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4]=='1')",
+                    str(_PROJECT),
+                    str(project),
+                    str(staged),
+                    "1" if extend_echo_delay else "0",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+            )
+            if check_config.returncode:
+                raise ValueError(
+                    "새 Recap 버전에서 기존 설정을 검증하지 못해 업데이트를 중단했습니다."
+                )
+            built = build_launcher_app(
+                output_dir=destination,
+                project_dir=project,
+                python_executable=runtime,
+                bundle_id=info["CFBundleIdentifier"],
+                host=launcher["host"],
+                port=launcher["port"],
+                version=version,
+                bundle_source=True,
+                preserve_config=staged,
+            )
     except BaseException:
         # 이번 실행이 만든 빈 디렉토리만 회수한다.
         if not any(destination.iterdir()):
@@ -183,6 +227,11 @@ def main() -> int:
     parser.add_argument("--installed-app", type=Path, help="기존 Recap.app 경로")
     parser.add_argument("--output-dir", type=Path, help="업데이트 앱을 담을 새 폴더")
     parser.add_argument("--python", type=Path, help="기존 Recap 환경의 Python 절대 경로")
+    parser.add_argument(
+        "--extend-echo-delay",
+        action="store_true",
+        help="새 앱에서 마이크 에코 탐색 지연을 최대 1000ms까지 늘립니다.",
+    )
     args = parser.parse_args()
     if sys.platform != "darwin":
         parser.error("업데이트는 Recap을 실행하는 Mac에서 준비해 주세요.")
@@ -192,6 +241,7 @@ def main() -> int:
             installed_app=args.installed_app or _default_app(),
             output_dir=args.output_dir,
             python=args.python,
+            extend_echo_delay=args.extend_echo_delay,
         )
     except (
         OSError,

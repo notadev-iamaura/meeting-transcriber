@@ -90,6 +90,14 @@ def _interval_union(intervals: Any, max_gap: float = 0.0) -> list[tuple[float, f
     return merged
 
 
+def _has_speech(
+    spans: list[tuple[float, float]], ends: list[float], left: float, right: float
+) -> bool:
+    """시간순으로 합친 음성 중 구간 안에 실제로 들어오는 조각이 있는지 확인한다."""
+    index = bisect_right(ends, left)
+    return index < len(spans) and spans[index][0] < right
+
+
 def uncovered_mic_speech(
     speech: Any,
     rows: Any,
@@ -187,15 +195,19 @@ def uncovered_mic_speech(
                 left_caption_turn = turn if turns[turn][0] < raw_lower else None
         # 자막과 이어진 꼬리·첫음절을 합쳐서만 기준을 채우면, 양옆 본문에 이미
         # 포함됐을 수 있다. 같은 공백을 재인식한 뒤 새 문구가 확인될 때만 표시한다.
-        first_decode = bisect_right(decode_ends, raw_lower)
         if (
             touches_caption
             and interior_voiced + 1e-9 < settings.missing_speech_min_seconds
             and raw_upper - raw_lower <= _MAX_EDGE_SECONDS
             and lower in named_ends
             and upper in named_starts
-            and first_decode < len(decode)
-            and decode_starts[first_decode] < raw_upper
+            and _has_speech(decode, decode_ends, raw_lower, raw_upper)
+            # 시각 허용치가 140ms보다 짧으면 같은 음절 묶음도 자막 여백에서
+            # 끊길 수 있다. 재인식 대상에 들지 않는 독립 음성은 그대로 남긴다.
+            and (
+                _has_speech(evidence, evidence_ends, raw_lower, lower)
+                or _has_speech(evidence, evidence_ends, upper, raw_upper)
+            )
         ):
             continue
         for left, right, voiced in groups:

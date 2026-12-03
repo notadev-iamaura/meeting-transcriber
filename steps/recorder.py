@@ -45,6 +45,10 @@ from steps.zoom_capture_session import ChannelActivity, ZoomCaptureSession
 logger = logging.getLogger(__name__)
 
 _CAPTURE_FAILURE_PREFIX = b"capture-failure="
+# AudioHardwareBase.h의 장치 중지·교체·스트림 변경·준비 지연만 자동 재연결한다.
+_RECOVERABLE_AUDIO_STATUS = {
+    int.from_bytes(code, "big") for code in (b"stop", b"!obj", b"!dev", b"!str", b"nrdy")
+}
 _CAPTURE_FAILURE_STAGES = (
     "startup",
     "input_layout",
@@ -1167,7 +1171,7 @@ class AudioRecorder:
             return failure.error_code in {3, 4, 5, 7}
         return (
             failure.error_domain == "NSOSStatusErrorDomain"
-            and failure.error_code != int.from_bytes(b"perm", "big")
+            and failure.error_code in _RECOVERABLE_AUDIO_STATUS
         )
 
     async def _resume_zoom_capture(self) -> bool:
@@ -1226,6 +1230,9 @@ class AudioRecorder:
             logger.info("같은 Zoom 회의의 녹음을 새 구간에서 재개했습니다.")
             return True
         except Exception as exc:
+            if isinstance(exc, CaptureStartError) and self._interrupted_failure is not None:
+                self._interrupted_failure["resume_stage"] = exc.stage
+                self._interrupted_failure["resume_message"] = str(exc)
             logger.warning("Zoom 녹음을 재개하지 못했습니다 (%s).", type(exc).__name__)
             return False
 
@@ -1233,7 +1240,11 @@ class AudioRecorder:
         """실패를 먼저 알리고 남은 프로세스도 q로 마감하되 모든 원본을 보존한다."""
         if self._process and self._process.returncode is not None and self._native_capture_drain:
             await asyncio.wait((self._native_capture_drain,), timeout=0.25)
-        failure = self._recording_error_details(self._meeting_id, self._partial_recording_files())
+        failure = self._recording_error_details(
+            self._meeting_id,
+            self._partial_recording_files(),
+            stage=(self._interrupted_failure or {}).get("resume_stage"),
+        )
         self._record_zoom_failure(failure)
         if self._interrupted_failure is not None:
             notice = (
@@ -1241,6 +1252,8 @@ class AudioRecorder:
                 if self._resume_cancelled
                 else "자동으로 녹음을 재개하지 못했습니다."
             )
+            if not self._resume_cancelled and self._interrupted_failure.get("resume_message"):
+                notice += f" {self._interrupted_failure['resume_message']}"
             failure["error"] = f"{notice} {failure['error']}"
             for key in (
                 "stage",
@@ -1729,6 +1742,20 @@ class AudioRecorder:
         if expected_meeting_id and self._meeting_id and expected_meeting_id != self._meeting_id:
             return None, None
         self.cancel_capture_resume(expected_meeting_id)
+        stop = self._finish_recording_stop(_from_guard, zoom_session, expected_meeting_id)
+        if not _from_guard and self._zoom_capture and len(self._zoom_capture.parts) > 1:
+            # 이미 병합을 시작한 요청이 취소돼도 저장 결과와 완료 알림을 함께 확정한다.
+            from core.nightly_window import finish_started_write
+
+            return await finish_started_write(stop)
+        return await stop
+
+    async def _finish_recording_stop(
+        self,
+        _from_guard: bool,
+        zoom_session: ZoomTopicObservation | None,
+        expected_meeting_id: str | None,
+    ) -> tuple[RecordingResult | None, dict[str, Any] | None]:
         async with self._state_lock:
             if zoom_session is not None and self._zoom_topic is not zoom_session:
                 return None, None

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import plistlib
+import shutil
+import sys
 from pathlib import Path
 
 import pytest
@@ -79,6 +81,46 @@ def test_failed_update_preserves_installed_files_and_guards_publication(
         prepare_update(project=project, installed_app=old, output_dir=output)
     assert config.read_bytes() == before
     assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    ("extend", "setting", "expected"),
+    [
+        (False, "echo_max_delay_ms: 500", "echo_max_delay_ms: 500"),
+        (True, "echo_max_delay_ms: 500", "echo_max_delay_ms: 1000"),
+        (True, "echo_max_delay_ms: 1000", "echo_max_delay_ms: 1000"),
+        (True, "echo_suppression: false", "echo_suppression: false"),
+    ],
+)
+def test_update_changes_only_the_requested_echo_delay_in_the_new_app(
+    installation: tuple[Path, Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    extend: bool,
+    setting: str,
+    expected: str,
+) -> None:
+    project, old, _ = installation
+    root = Path(__file__).resolve().parents[1]
+    for relative in ("config.py", "core/huggingface_credentials.py"):
+        shutil.copyfile(root / relative, project / relative)
+    monkeypatch.setattr(
+        "scripts.prepare_app_update._select_runtime", lambda *_: Path(sys.executable)
+    )
+    relative_config = Path(BUNDLED_PROJECT_RELATIVE_PATH) / "config.yaml"
+    original = (
+        "# 기존 설정\r\npaths: {base_dir: ~/custom-500}\r\n"
+        f"recording:\r\n  split_track_processing:\r\n    {setting} # local\r\n"
+    ).encode()
+    (old / relative_config).write_bytes(original)
+    result = prepare_update(
+        project=project, installed_app=old, output_dir=tmp_path / "new", extend_echo_delay=extend
+    )
+    assert (old / relative_config).read_bytes() == original
+    assert (result / relative_config).read_bytes() == original.replace(
+        setting.encode(), expected.encode()
+    )
+    assert (result / relative_config).stat().st_mode & 0o777 == 0o600
 
 
 def test_moved_launcher_can_use_recipient_runtime_without_executing_it_as_the_app(
