@@ -882,7 +882,10 @@ def test_stop_during_reconnection_cancels_resume_once(browser: Browser) -> None:
             alert.locator("summary").click()
             _send_event(page, "recording_error", fixture.recording["last_error"])
             expect(alert.locator("li").first).to_be_visible()
-            expect(page.locator("#errorBanner")).to_be_hidden()
+            # 토스트는 전환 효과를 위해 닫힌 상태에서도 화면 위쪽에 배치된다.
+            expect(page.locator("#errorBanner")).not_to_be_in_viewport()
+            expect(page.locator("#errorBanner")).to_have_attribute("aria-hidden", "true")
+            expect(page.locator("#errorMessage")).to_be_empty()
             expect(page.locator("#recordingOutcome")).to_be_hidden()
             _send_event(page, "recording_duration", late)
             expect(page.locator("#recordingOverlay")).to_be_hidden()

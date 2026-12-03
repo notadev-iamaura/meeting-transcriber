@@ -630,7 +630,7 @@
                     preserved.hidden = startup && !detail.partial_files_preserved;
                     App.safeText(preserved, detail.partial_files_preserved
                         ? (startup && detail.partial_audio_detected !== true ? "준비 중 생성된 파일에서 재생할 수 있는 음성은 확인되지 않았습니다."
-                            : "부분 녹음 파일을 보존했습니다. 불완전할 수 있어 자동 전사하지 않았습니다.")
+                            : "부분 녹음 파일을 보존했습니다. 불완전할 수 있어 자동 전사하지 않았습니다. 복구 가능한 파일은 홈의 ‘남은 녹음 복구’에서 저장할 수 있습니다.")
                         : (startup ? "" : "저장된 부분 파일은 확인되지 않았습니다. 이번 녹음은 자동 전사하지 않았습니다."));
                     App.safeText(document.getElementById("recordingFailureAdvice"), advice);
                     _setRecordingText("recordingFailureGaps", App.formatRecordingGaps(detail.gaps));
