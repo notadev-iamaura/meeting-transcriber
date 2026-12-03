@@ -29,6 +29,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# 장치 전환 중 Zoom이 I/O를 닫았다가 다시 여는 시간만 기다린다.
+# 조회 시간을 포함한 전체 제한은 녹음기의 동일 회의 확인 단계가 적용한다.
+_RESUME_RECHECK_DELAYS = (0.25, 0.5, 1.0)
+
 
 # === 에러 계층 ===
 
@@ -157,20 +161,26 @@ class ZoomDetector:
 
     async def _can_resume_zoom(self, session: ZoomTopicObservation) -> bool:
         """녹음기 잠금 안에서 호출되므로 폴링 잠금을 잡거나 회의 전이를 발생시키지 않는다."""
-        if not self._owns_active_session(session):
-            return False
         try:
+            for delay in (0.0, *_RESUME_RECHECK_DELAYS):
+                if delay:
+                    await asyncio.sleep(delay)
+                if not self._owns_active_session(session):
+                    return False
+                current = await self._activity_checker.check(require_coreaudio=True)
+                if current.source != "coreaudio" or not self._owns_active_session(session):
+                    return False
+                if current.active:
+                    break
+            else:
+                return False
+            if current.active_pids != self._session_pids:
+                return False
             topic, ambiguous, authorized = await self._activity_checker.read_meeting_topic()
-            current = await self._activity_checker.check(require_coreaudio=True)
         except Exception as exc:
             logger.warning("Zoom 재개 전 회의 확인 실패 (%s)", type(exc).__name__)
             return False
-        if not (
-            self._owns_active_session(session)
-            and current.source == "coreaudio"
-            and current.active
-            and current.active_pids == self._session_pids
-        ):
+        if not self._owns_active_session(session):
             return False
         title = normalize_zoom_topic(topic) if authorized else ""
         if session.title and not title:

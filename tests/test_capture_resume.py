@@ -21,7 +21,9 @@ from config import AppConfig, PathsConfig
 from core.recording_recovery import _wav_header, load_recording_parts, pending_recording_manifests
 from core.zoom_topic import ZoomTopicObservation
 from steps.recorder import AudioRecorder, FFmpegRecordError
+from steps.zoom_activity import ZoomActivityResult
 from steps.zoom_capture_session import ChannelActivity
+from steps.zoom_detector import ZoomDetector
 
 _HELPER = r"""
 import os, pathlib, select, sys
@@ -106,6 +108,71 @@ async def _until(condition):
     async with asyncio.timeout(6):
         while not condition():
             await asyncio.sleep(0.01)
+
+
+@pytest.mark.parametrize("change", ["same_call", "new_pid", "new_topic"])
+async def test_watchdog_waits_for_route_and_rechecks_call_after_first_frame(
+    call: Any, monkeypatch: pytest.MonkeyPatch, change: str
+):
+    """실제 자식 종료 뒤 첫 시도와 첫 프레임 확인 시점 모두 장치 교체 공백을 주입한다."""
+    detector = ZoomDetector(call.rec._config)
+    detector.bind_recorder(call.rec)
+    monkeypatch.setattr("steps.zoom_detector._RESUME_RECHECK_DELAYS", (0,))
+    active = ZoomActivityResult(True, "coreaudio", 1, (101,))
+    inactive = ZoomActivityResult(False, "coreaudio")
+    restored = ZoomActivityResult(True, "coreaudio", 1, (202,)) if change == "new_pid" else active
+    samples = AsyncMock(side_effect=[active, inactive, restored, inactive, active])
+    monkeypatch.setattr(detector._activity_checker, "check", samples)
+    topics = AsyncMock(
+        side_effect=[
+            ("회의 A", False, True),
+            ("회의 B" if change == "new_topic" else "회의 A", False, True),
+        ]
+    )
+    monkeypatch.setattr(detector._activity_checker, "read_meeting_topic", topics)
+    await detector.check_once()
+    call.rec._zoom_topic.observe("회의 A")
+    call.fail(1)
+    await _until(lambda: bool(call.rec.get_status()["gaps"]) or not call.rec.is_recording)
+    if change == "same_call":
+        assert samples.await_count == 5 and topics.await_count == 2
+        assert len(call.paths) == 2
+        result = await call.rec.stop_recording()
+        assert result is not None and len(result.gaps) == 1
+        call.complete.assert_awaited_once()
+    else:
+        await _until(lambda: call.rec._zoom_capture is None)
+        parts = load_recording_parts(call.paths[0].with_suffix(".parts.json"))
+        assert [part.confirmed for part in parts] == (
+            [True] if change == "new_pid" else [True, False]
+        )
+        assert call.rec.get_status()["last_error"]["error_code"] == 7
+        call.complete.assert_not_awaited()
+
+
+async def test_stop_interrupts_route_recheck_delay_without_opening_another_helper(
+    call: Any, monkeypatch: pytest.MonkeyPatch
+):
+    detector = ZoomDetector(call.rec._config)
+    detector.bind_recorder(call.rec)
+    monkeypatch.setattr("steps.zoom_detector._RESUME_RECHECK_DELAYS", (10,))
+    samples = AsyncMock(
+        side_effect=[
+            ZoomActivityResult(True, "coreaudio", 1, (101,)),
+            ZoomActivityResult(False, "coreaudio"),
+        ]
+    )
+    monkeypatch.setattr(detector._activity_checker, "check", samples)
+    topics = AsyncMock(return_value=("", False, False))
+    monkeypatch.setattr(detector._activity_checker, "read_meeting_topic", topics)
+    await detector.check_once()
+    call.fail(1)
+    await _until(lambda: samples.await_count == 2)
+    with pytest.raises(FFmpegRecordError):
+        await asyncio.wait_for(call.rec.stop_recording(), 2)
+    assert samples.await_count == 2 and len(call.paths) == 1
+    topics.assert_not_awaited()
+    assert not call.rec.is_recording and call.paths[0].is_file()
 
 
 @pytest.mark.parametrize("short", [False, True])

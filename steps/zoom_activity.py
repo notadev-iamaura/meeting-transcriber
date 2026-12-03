@@ -171,7 +171,9 @@ class ZoomAudioActivityChecker:
         payload = await self._run_helper()
         processes = payload.get("processes", [])
         process_count = len(processes) if isinstance(processes, list) else 0
-        active = payload.get("active") is True
+        active = payload.get("active")
+        if not isinstance(active, bool):
+            raise ZoomActivityError("Zoom 오디오 활동 상태를 확인할 수 없습니다.")
         return ZoomActivityResult(
             active=active,
             source="coreaudio",

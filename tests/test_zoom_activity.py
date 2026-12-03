@@ -98,6 +98,13 @@ async def test_only_verified_audio_process_ids_can_identify_a_resumable_call(pro
     assert result.active_pids == pids
 
 
+@pytest.mark.parametrize("payload", [{}, {"active": 0}, {"active": "false"}])
+async def test_unknown_activity_is_not_a_retryable_inactive_sample(payload):
+    checker = ZoomAudioActivityChecker(process_name="CptHost")
+    with patch.object(checker, "_run_helper", AsyncMock(return_value=payload)):
+        assert (await checker.check(require_coreaudio=True)).source == "unavailable"
+
+
 @pytest.mark.asyncio
 async def test_coreaudio_failure_falls_back_to_process() -> None:
     """CoreAudio 확인 실패 시 pgrep 폴백 결과를 반환한다."""

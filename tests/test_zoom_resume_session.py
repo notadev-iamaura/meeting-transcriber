@@ -19,6 +19,7 @@ OTHER = ZoomActivityResult(True, "coreaudio", 2, (101, 303))
 
 @pytest.fixture
 def call(tmp_path, monkeypatch):
+    monkeypatch.setattr("steps.zoom_detector._RESUME_RECHECK_DELAYS", (0, 0, 0))
     config = AppConfig(paths=PathsConfig(base_dir=str(tmp_path)))
     detector = ZoomDetector(config)
     checker = detector._activity_checker
@@ -58,6 +59,8 @@ async def test_unverified_or_replaced_audio_cannot_resume(call, sample):
     session = recorder.track_zoom_topic.call_args.args[0]
     checker.check.return_value = sample
     assert not await check(session)
+    assert checker.check.await_count == (5 if sample == INACTIVE else 2)
+    checker.read_meeting_topic.assert_not_awaited()
 
 
 @pytest.mark.parametrize("sample", [OTHER, ZoomActivityResult(True, "pgrep"), "error"])
@@ -84,9 +87,20 @@ async def test_short_route_pause_requires_new_active_audio_before_resume(call):
     session = recorder.track_zoom_topic.call_args.args[0]
     checker.check.return_value = INACTIVE
     assert await detector.check_once()  # 장치 전환 중 한 표본은 종료 유예 중
-    assert not await check(session)
-    checker.check.return_value = ACTIVE
+    checker.check.side_effect = [INACTIVE, INACTIVE, ACTIVE]
     assert await check(session)
+    checker.read_meeting_topic.assert_awaited_once()
+
+
+@pytest.mark.parametrize("unknown", [OTHER, ZoomActivityResult(False, "unavailable")])
+async def test_retry_stops_immediately_when_route_proof_changes(call, unknown):
+    detector, checker, recorder, check = call
+    await detector.check_once()
+    session = recorder.track_zoom_topic.call_args.args[0]
+    checker.check.side_effect = [INACTIVE, unknown, ACTIVE]
+    assert not await check(session)
+    assert checker.check.await_count == 3
+    checker.read_meeting_topic.assert_not_awaited()
 
 
 async def test_unknown_start_identity_is_never_inferred_from_later_audio(call):
