@@ -191,6 +191,24 @@ def load_recording_parts(manifest: Path) -> tuple[RecordingPart, ...]:
     return _parts(manifest, _read_json(manifest))
 
 
+def _check_identity(data: dict[str, Any], path: Path, status: os.stat_result) -> list[int]:
+    identity = [
+        status.st_dev,
+        status.st_ino,
+        status.st_size,
+        status.st_mtime_ns,
+        status.st_ctime_ns,
+    ]
+    recorded = data.get("sources", {})
+    if not isinstance(recorded, dict) or recorded.get(path.name) not in (
+        None,
+        identity[:2],
+        identity,
+    ):
+        raise OSError("보관한 녹음 구간이 교체되거나 변경되었습니다.")
+    return identity
+
+
 def save_recording_parts(
     manifest: Path, parts: Sequence[RecordingPart], *, lock: BinaryIO | None = None
 ) -> None:
@@ -221,6 +239,12 @@ def save_recording_parts(
                 or [p.path for p in previous] != [p.path for p in parts[: len(previous)]]
             ):
                 raise OSError("기존 녹음 복구 기록을 교체할 수 없습니다.")
+            data["sources"] = old.get("sources", {})
+        # 진행 중에는 크기와 시각이 계속 바뀌므로 파일 자체만 식별한다.
+        for part in parts:
+            if part.confirmed and part.path.exists():
+                identity = _check_identity(data, part.path, part.path.lstat())
+                data.setdefault("sources", {}).setdefault(part.path.name, identity[:2])
         atomic_write_json(manifest, data, backup=False)
 
 
@@ -241,10 +265,24 @@ def pending_recording_manifests(temp_dir: Path) -> list[Path]:
             if data.get("published"):
                 continue
             with acquire_recording_lock(manifest):
-                if not _read_json(manifest).get("published"):
-                    lengths = [recording_part_seconds(p.path) for p in parts if p.confirmed]
-                    if any(lengths):
-                        pending.append(manifest)
+                data = _read_json(manifest)
+                if data.get("published"):
+                    continue
+                # 사용자가 목록에서 선택한 뒤 파일이 바뀌면 게시와 중복본 정리를 중단한다.
+                identities = {}
+                has_audio = False
+                for part in _parts(manifest, data):
+                    if part.confirmed:
+                        with _open_file(part.path) as source:
+                            identities[part.path.name] = _check_identity(
+                                data, part.path, os.fstat(source.fileno())
+                            )
+                            has_audio |= _pcm_size(source)[1] > 0
+                if has_audio:
+                    if data.get("sources") != identities:
+                        data["sources"] = identities
+                        atomic_write_json(manifest, data, backup=False)
+                    pending.append(manifest)
         except OSError:
             continue
     for path in files:
@@ -261,6 +299,9 @@ def pending_recording_manifests(temp_dir: Path) -> list[Path]:
                 with acquire_recording_lock(manifest) as lock:
                     if not manifest.exists():
                         save_recording_parts(manifest, [RecordingPart(path, 0)], lock=lock)
+                        data = _read_json(manifest)
+                        data["sources"] = {path.name: _check_identity(data, path, path.lstat())}
+                        atomic_write_json(manifest, data, backup=False)
                         pending.append(manifest)
         except (OSError, ValueError):
             continue
@@ -277,7 +318,7 @@ class _AudioPart:
 
 
 def _plan(
-    parts: Sequence[RecordingPart], stack: ExitStack
+    parts: Sequence[RecordingPart], data: dict[str, Any], stack: ExitStack
 ) -> tuple[list[_AudioPart], dict[str, Any], int]:
     sources: list[_AudioPart] = []
     intervals: list[dict[str, Any]] = []
@@ -290,6 +331,7 @@ def _plan(
             continue
         stream = stack.enter_context(_open_file(part.path))
         status = os.fstat(stream.fileno())
+        _check_identity(data, part.path, status)
         part_rate, frames = _pcm_size(stream)
         if not frames:
             continue
@@ -328,13 +370,14 @@ def _plan(
     )
 
 
-def _write_audio(staged: Path, sources: list[_AudioPart], rate: int) -> str:
+def _write_audio(staged: Path, sources: list[_AudioPart], rate: int, stack: ExitStack) -> str:
     """파일 전체를 메모리에 올리지 않고 정확한 PCM 바이트와 누락 구간만 기록한다."""
     frames = sum(s.gap + s.frames for s in sources)
     header = _wav_header(rate, frames)
     digest = hashlib.sha256(header)
     zeros = bytes(256 * 1024)
     with staged.open("xb") as output:
+        stack.callback(staged.unlink, missing_ok=True)
         os.fchmod(output.fileno(), 0o600)
         output.write(header)
         for source in sources:
@@ -365,7 +408,10 @@ def _write_audio(staged: Path, sources: list[_AudioPart], rate: int) -> str:
 
 def _verify(target: Path, digest: str) -> None:
     with _open_file(target) as stream:
-        if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+        actual = hashlib.sha256()
+        while block := stream.read(1024 * 1024):
+            actual.update(block)
+        if actual.hexdigest() != digest:
             raise OSError("저장된 WAV와 복구한 음성이 일치하지 않습니다.")
 
 
@@ -418,18 +464,27 @@ def _publish(
             if _read_json(sidecar) != metadata:
                 raise FileExistsError("같은 이름의 다른 녹음 복구 기록이 있습니다.")
         else:
-            temporary = sidecar.with_name(f".{uuid.uuid4().hex}.tmp")
+            fd, name = tempfile.mkstemp(dir=target.parent, prefix=".recovery-", suffix=".tmp")
+            temporary = Path(name)
             try:
-                atomic_write_json(temporary, metadata, backup=False)
+                with os.fdopen(fd, "w", encoding="utf-8") as output:
+                    json.dump(metadata, output, ensure_ascii=False, indent=2)
+                    output.flush()
+                    os.fsync(output.fileno())
                 rename_no_replace(parent, temporary.name, sidecar.name)
                 os.fsync(parent)
             finally:
                 temporary.unlink(missing_ok=True)
         if not target.exists() and not target.is_symlink():
             if short_recorded_at is not None:
+                from core.quarantine import QuarantineError
                 from security.audio_retention import preserve_short_recording
 
-                if preserve_short_recording(staged, target.parent, short_recorded_at) != target:
+                try:
+                    saved = preserve_short_recording(staged, target.parent, short_recorded_at)
+                except QuarantineError as exc:
+                    raise OSError("짧은 녹음을 보관하지 못했습니다.") from exc
+                if saved != target:
                     raise FileExistsError("짧은 녹음 보관 중 대상 이름이 변경되었습니다.")
             else:
                 if before_publish is not None:
@@ -447,6 +502,7 @@ def merge_recording_parts(
     lock: BinaryIO | None = None,
     short_recorded_at: datetime | None = None,
     before_publish: Callable[[Path, Path], None] | None = None,
+    partial: bool = False,
 ) -> RecoveredRecording:
     """원본이 모두 읽히고 게시된 사본이 일치한 뒤에만 중복된 구간 파일을 정리한다."""
     if target.suffix != ".wav" or target.parent == manifest.parent:
@@ -479,14 +535,20 @@ def merge_recording_parts(
                 return _result(target, metadata)
         elif any(path.exists() or path.is_symlink() for path in (target, sidecar)):
             raise FileExistsError("같은 이름으로 저장한 녹음이 이미 있습니다.")
-        sources, metadata, rate = _plan(parts, stack)
+        sources, metadata, rate = _plan(parts, data, stack)
+        # 자동 게시 중단 뒤 수동으로 재시도하더라도 이미 게시한 설명은 그대로 검증한다.
+        if previous and sidecar.exists():
+            original = _read_json(sidecar)
+            if "partial" in original:
+                metadata["partial"] = original["partial"]
+        elif partial:
+            metadata["partial"] = True
         if short_recorded_at is None:
             staged = target.with_name(f".{uuid.uuid4().hex}.tmp")
         else:
             folder = stack.enter_context(tempfile.TemporaryDirectory(dir=target.parent))
             staged = Path(folder) / target.name
-        stack.callback(staged.unlink, missing_ok=True)
-        digest = _write_audio(staged, sources, rate)
+        digest = _write_audio(staged, sources, rate, stack)
         metadata["sha256"] = digest
         receipt = {"destination": destination, "file": target.name, "sha256": digest}
         if previous and previous != receipt:

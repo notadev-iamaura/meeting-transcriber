@@ -64,9 +64,12 @@ def test_no_echo_path_keeps_simultaneous_independent_inputs_bitwise_unchanged() 
     np.testing.assert_array_equal(result, mic)
 
 
-@pytest.mark.parametrize(("delay_ms", "gain"), [(82, 0.08), (850, 1.0)])
+@pytest.mark.parametrize(
+    ("delay_ms", "gain", "legacy_limit", "expected_removal"),
+    [(82, 0.08, True, True), (850, 1.0, False, True), (850, 1.0, True, False)],
+)
 def test_compressed_reflections_keep_double_talk_and_honor_configured_delay(
-    tmp_path: Path, delay_ms: int, gain: float
+    tmp_path: Path, delay_ms: int, gain: float, legacy_limit: bool, expected_removal: bool
 ) -> None:
     """같은 녹음의 명시적 지연 상한, 작은 겹말, 부분 무음과 원격 PCM을 검사한다."""
     far = _bandlimited(23, 11 * RATE)
@@ -88,32 +91,40 @@ def test_compressed_reflections_keep_double_talk_and_honor_configured_delay(
         recording.comment = RECORDING_TRACK_COMMENT
         recording.write(np.column_stack((mic, far)))
     raw, _ = sf.read(source, dtype="int16")
+    settings = (
+        SplitTrackProcessingConfig(echo_max_delay_ms=500)
+        if legacy_limit
+        else SplitTrackProcessingConfig()
+    )
     with open_audio_path_no_symlinks(source) as (_, identity):
-        for settings in (
-            SplitTrackProcessingConfig(),
-            SplitTrackProcessingConfig(echo_max_delay_ms=500),
-        ):
-            output = tmp_path / str(settings.echo_max_delay_ms)
-            output.mkdir()
-            tracks = extract_recording_tracks(
-                source, output, (MIC_CHANNEL, SYSTEM_CHANNEL), identity, echo_settings=settings
-            )
-            cleaned, _ = sf.read(tracks[MIC_CHANNEL], dtype="int16")
-            remote, _ = sf.read(tracks[SYSTEM_CHANNEL], dtype="int16")
-            np.testing.assert_array_equal(remote, raw[:, SYSTEM_CHANNEL])
-            np.testing.assert_array_equal(cleaned[muted], 0)
-            np.testing.assert_array_equal(cleaned[reply], raw[reply, MIC_CHANNEL])
-            if delay_ms > settings.echo_max_delay_ms:
-                np.testing.assert_array_equal(cleaned, raw[:, MIC_CHANNEL])
-                continue
-            solo = slice(RATE, overlap.start)
-            assert np.linalg.norm(cleaned[solo]) < 0.01 * np.linalg.norm(raw[solo, MIC_CHANNEL])
-            expected = near[overlap]
-            actual = cleaned[overlap] / 32768
-            assert np.linalg.norm(actual - expected) < 0.1 * np.linalg.norm(expected)
-            assert np.dot(actual, expected) / np.dot(expected, expected) == pytest.approx(
-                1, abs=0.02
-            )
+        tracks = extract_recording_tracks(
+            source, tmp_path, (MIC_CHANNEL, SYSTEM_CHANNEL), identity, echo_settings=settings
+        )
+    cleaned, _ = sf.read(tracks[MIC_CHANNEL], dtype="int16")
+    remote, _ = sf.read(tracks[SYSTEM_CHANNEL], dtype="int16")
+    np.testing.assert_array_equal(remote, raw[:, SYSTEM_CHANNEL])
+    np.testing.assert_array_equal(cleaned[muted], 0)
+    np.testing.assert_array_equal(cleaned[reply], raw[reply, MIC_CHANNEL])
+    if not expected_removal:
+        np.testing.assert_array_equal(cleaned, raw[:, MIC_CHANNEL])
+        return
+    solo = slice(RATE, overlap.start)
+    assert np.linalg.norm(cleaned[solo]) < 0.01 * np.linalg.norm(raw[solo, MIC_CHANNEL])
+    expected = near[overlap]
+    actual = cleaned[overlap] / 32768
+    assert np.linalg.norm(actual - expected) < 0.1 * np.linalg.norm(expected)
+    assert np.dot(actual, expected) / np.dot(expected, expected) == pytest.approx(1, abs=0.02)
+
+
+def test_compression_without_a_repeatable_transfer_keeps_original() -> None:
+    """일부 창의 음량 곡선이 정확해도 다른 창을 설명하지 못하면 차감하지 않는다."""
+    far = np.random.default_rng(99).normal(0, 0.043, 8 * RATE).astype(np.float32)
+    replay = np.pad(far, (1380, 0))[: len(far)] * 0.6
+    mic = 0.027 * np.tanh(replay / 0.027)
+    mic.reshape(-1, RATE // 2)[1::2] *= 0.1
+    actual, applied = suppress_recording_echo(mic, np.pad(far, (RATE, 0)), RATE)
+    assert not applied
+    np.testing.assert_array_equal(actual, mic)
 
 
 @pytest.mark.parametrize(("rate", "ppm"), [(8000, -150), (16000, 150), (48000, 150)])

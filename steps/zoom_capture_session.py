@@ -107,15 +107,17 @@ class ZoomCaptureSession:
         self._save()
         return path
 
-    def confirm(self, first_frame_at: float) -> None:
+    def confirm(self, first_frame_at: float, sample_rate: int) -> None:
         if self.origin is None:
             self.origin = first_frame_at
             return
-        start = max(self._last_end, first_frame_at - self.origin)
+        # 실시간 안내와 저장된 WAV의 무음 범위가 같은 샘플에서 시작하고 끝나야 한다.
+        previous_end = round(self._last_end * sample_rate) / sample_rate
+        start = max(previous_end, round((first_frame_at - self.origin) * sample_rate) / sample_rate)
         self.parts[-1] = replace(self.parts[-1], start_seconds=start, confirmed=True)
         self._save()
-        if start > self._last_end:
-            self.gaps.append({"start_seconds": self._last_end, "end_seconds": start})
+        if start > previous_end:
+            self.gaps.append({"start_seconds": previous_end, "end_seconds": start})
 
     def close(self) -> None:
         try:

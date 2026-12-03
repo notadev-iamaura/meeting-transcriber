@@ -308,6 +308,7 @@ def _validated_path(
         if np.any(sparse)
         else np.zeros_like(sparse)
     )
+    del full
     candidates = [
         (np.array([gain]), delay),
         (reflected, delay - earlier),
@@ -755,11 +756,7 @@ def suppress_recording_echo(
         else:
             path, path_reference = clock_path
         clear: list[_Window] = []
-        if (
-            width == coarse_width
-            and clock_path is None
-            and (path is None or path.validation_error > 0.001)
-        ):
+        if width == coarse_width and clock_path is None:
             # 강한 겹말이 전체 경로를 탈락시켰을 수 있다. 같은 지연에서 재생 차분이
             # 마이크 차분 에너지의 절반 이상을 설명하는 상위 절반의 창을 쓴다.
             # 새로 고른 창도 학습/검증에 나누며 모든 검증 창에 엄격한 잔차 한도를 적용한다.
@@ -768,22 +765,19 @@ def suppress_recording_echo(
             cutoff = max(0.5**0.5, scores[rank - 1])
             clear = [window for window in windows if window.correlation >= cutoff]
             if path is None and _MIN_WINDOWS <= len(clear) < len(windows):
-                path = _validated_path(
-                    mic, reference, rate, clear, paths + (previous or []), width, strict=True
-                )
+                path = _validated_path(mic, reference, rate, clear, prior, width, strict=True)
             if path is None:
                 # 저음 겹말은 차분 상관이 높아도 원파형 에너지를 크게 바꾼다.
                 # 직접음이 확인된 창만 골라도 학습·검증 구간과 잔차 한도는 동일하다.
                 direct = _direct_replay_windows(mic, reference, windows, width)
                 if _MIN_WINDOWS <= len(direct) < len(windows) and direct != clear:
-                    path = _validated_path(
-                        mic, reference, rate, direct, paths + (previous or []), width, strict=True
-                    )
+                    path = _validated_path(mic, reference, rate, direct, prior, width, strict=True)
         prediction = (
             _predict(path_reference, path.taps, path.start_delay, history, len(mic))
             if path is not None
             else None
         )
+        # 독립 검증에서 이미 30dB 이상 설명된 경로는 압축을 추가로 맞추지 않는다.
         if clear and (path is None or path.validation_error > 0.001):
             compressed = _compressed_replay(mic, reference, rate, clear, prediction)
             if compressed is not None:

@@ -797,6 +797,11 @@ def test_home_recovers_once_and_meeting_shows_preserved_gap(browser: Browser) ->
             expect(gaps).to_contain_text("00:00:21–00:00:25")
             expect(gaps).to_contain_text("무음")
             fixture.recording_gaps = []
+            fixture.partial_recording = True
+            page.reload()
+            expect(gaps).to_contain_text("마지막 저장 시점")
+            expect(gaps).not_to_contain_text("무음")
+            fixture.partial_recording = False
             page.reload()
             expect(page.locator(".utterance-text").first).to_be_visible()
             expect(gaps).to_be_hidden()
@@ -865,13 +870,20 @@ def test_stop_during_reconnection_cancels_resume_once(browser: Browser) -> None:
             page.goto(f"{fixture.url}/app")
             _control(page, "record-start")
             expect(page.locator("#recordingOverlay")).to_be_visible()
-            fixture.recording.update(state="recovering")
+            fixture.recording.update(state="recovering", duration_seconds=9)
             late = {**fixture.recording, "state": "recording"}
             _send_event(page, "recording_duration", fixture.recording)
             with page.expect_request("**/api/recording/stop") as request:
-                page.get_by_role("button", name="녹음 끝내기", exact=True).click()
+                page.get_by_role("button", name="재개 취소하고 끝내기", exact=True).click()
             assert request.value.post_data_json == {"meeting_id": late["meeting_id"]}
-            expect(page.locator("#recordingOutcome")).to_be_visible()
+            alert = page.locator("#recordingFailure")
+            expect(alert).to_contain_text("자동 재개를 취소했습니다")
+            expect(alert).to_contain_text("입력 프레임 중단")
+            alert.locator("summary").click()
+            _send_event(page, "recording_error", fixture.recording["last_error"])
+            expect(alert.locator("li").first).to_be_visible()
+            expect(page.locator("#errorBanner")).to_be_hidden()
+            expect(page.locator("#recordingOutcome")).to_be_hidden()
             _send_event(page, "recording_duration", late)
             expect(page.locator("#recordingOverlay")).to_be_hidden()
             expect(page.locator("#recordingStatus")).to_be_hidden()

@@ -69,6 +69,7 @@ def test_recover_once_and_show_only_time_ranges(tmp_path: Path, seconds: int, sh
         job = MockJob(1, audio.stem, str(audio), "recorded")
         app.state.job_queue._queue.get_job_by_meeting_id = MagicMock(return_value=job)
         detail = f"/api/meetings/{audio.stem}"
+        assert client.get(detail).json()["partial_recording"] is True
         assert client.get(detail).json()["recording_gaps"] == expected
         sidecar = audio.with_suffix(".recovery.json")
         sidecar.write_text(

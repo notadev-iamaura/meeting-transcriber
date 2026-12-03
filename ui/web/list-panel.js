@@ -531,9 +531,12 @@
                 function _syncRecHUD(detail) {
                     var recovering = detail.state === "recovering";
                     _recMeetingId = detail.meeting_id || _recMeetingId;
-                    _setRecordingText("shortRecordingContinue", recovering ? "재연결 계속" : "계속 녹음");
                     if (!recovering || !_recRecovering) _recBaseSeconds = detail.duration_seconds || 0;
-                    _recRecovering = recovering;
+                    if (recovering !== _recRecovering) {
+                        _recRecovering = recovering;
+                        if (shortDialog.open) shortDialog.close("continue");
+                        if (!document.getElementById("recordingOverlayStopBtn").disabled) _setRecStopping(false);
+                    }
                     _recBaseWallClock = Date.now();
                     if (Number.isFinite(detail.min_duration_seconds)) _recMinimum = detail.min_duration_seconds;
                     if (recovering && _recTickTimer) {
@@ -550,7 +553,7 @@
                     var notes = [];
                     if (recovering) {
                         label = "녹음 중단 · 재연결 중";
-                        notes.push("연결될 때까지 음성이 저장되지 않습니다. 지금 끝내면 자동 재개를 취소합니다.");
+                        notes.push("연결될 때까지 음성이 저장되지 않습니다.");
                     }
                     if (gaps) notes.push(gaps);
                     var quiet = "";
@@ -691,7 +694,8 @@
                 }
 
                 function _setRecStopping(stopping) {
-                    var label = stopping ? "저장 확인 중…" : "녹음 끝내기";
+                    var label = _recRecovering ? "재개 취소하고 끝내기" : "녹음 끝내기";
+                    if (stopping) label = "저장 확인 중…";
                     var overlayStop = document.getElementById("recordingOverlayStopBtn");
                     var pillStop = document.getElementById("recordingStopBtn");
                     if (overlayStop) {
@@ -808,6 +812,12 @@
                             _showOutcome(detail);
                         } catch (err) {
                             if (stopEpoch !== _recEpoch && _recActive) return;
+                            var failure = err.recordingError;
+                            if (failure && failure.code === "capture_failed" && failure.occurred_at && _currentRecEvent(failure)) {
+                                onRecordingError({detail: failure});
+                                return;
+                            }
+                            if (_recStatusPending) await _recStatusPending;
                             var failedCapture = await _refreshRecordingStatus();
                             if (!failedCapture && !_recFailureSignature && !outcome) errorBanner.show("녹음 종료 결과 확인 필요: " + (err.message || "알 수 없는 오류"));
                             if (stopEpoch === _recEpoch) _setRecStopping(false);
@@ -816,7 +826,7 @@
 
                     var confirmedEpoch = null;
                     function requestStop() {
-                        if (_recMinimum > _elapsedRecordingSeconds() && _recActive) {
+                        if (!_recRecovering && _recMinimum > _elapsedRecordingSeconds() && _recActive) {
                             confirmedEpoch = _recEpoch;
                             shortDialog.returnValue = "continue";
                             shortDialog.showModal();

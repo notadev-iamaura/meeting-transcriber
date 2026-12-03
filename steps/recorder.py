@@ -141,6 +141,14 @@ class FFmpegRecordError(RecorderError):
     """ffmpeg 녹음 프로세스 관련 에러가 발생할 때."""
 
 
+class RecordingInterruptedError(FFmpegRecordError):
+    """이미 중단된 녹음의 정지 요청에 같은 실패를 반환한다."""
+
+    def __init__(self, failure: dict[str, Any]) -> None:
+        super().__init__(failure["error"])
+        self.failure = failure.copy()
+
+
 class AudioDeviceError(RecorderError):
     """오디오 장치를 찾거나 사용할 수 없을 때 발생한다."""
 
@@ -301,6 +309,7 @@ class AudioRecorder:
         self._auto_zoom = False
         self._recovering = False
         self._interrupted_failure: dict[str, Any] | None = None
+        self._resume_probe: asyncio.Future[bool] | None = None
         self._resume_cancelled = False
         self._first_frame_at: float | None = None
         self._channel_activity = ChannelActivity()
@@ -404,6 +413,8 @@ class AudioRecorder:
         if expected_meeting_id and expected_meeting_id != self._meeting_id:
             return
         self._resume_cancelled = True
+        if self._resume_probe is not None:
+            self._resume_probe.cancel()
         if self._recovering:
             self._first_audio_levels.set()
 
@@ -1108,13 +1119,18 @@ class AudioRecorder:
                 if reason is None:
                     continue
                 logger.error(f"녹음 도중 캡처 실패: {reason}")
-                if await self._resume_zoom_capture():
-                    continue
-                self._state = RecordingState.STOPPING
-                self._capture_watchdog_task = None
-                # 정지 요청과 같은 상태 lock을 유지한 채 취소에도 정리를 완료한다.
-                await self._await_critical_cleanup(self._abort_capture_locked(_from_guard=False))
-                return
+                resumed = False
+                try:
+                    resumed = await self._resume_zoom_capture()
+                finally:
+                    if not resumed:
+                        self._state = RecordingState.STOPPING
+                        self._capture_watchdog_task = None
+                        await self._await_critical_cleanup(
+                            self._abort_capture_locked(_from_guard=False)
+                        )
+                if not resumed:
+                    return
 
     def _record_zoom_failure(self, failure: dict[str, Any]) -> None:
         if self._zoom_capture is not None:
@@ -1130,7 +1146,15 @@ class AudioRecorder:
             or self._zoom_recovery_check is None
         ):
             return False
-        allowed = await asyncio.wait_for(self._zoom_recovery_check(session), timeout=6)
+        self._resume_probe = asyncio.ensure_future(self._zoom_recovery_check(session))
+        try:
+            allowed = await asyncio.wait_for(self._resume_probe, timeout=6)
+        except asyncio.CancelledError:
+            if self._resume_cancelled:
+                return False
+            raise
+        finally:
+            self._resume_probe = None
         return allowed and not self._resume_cancelled and not self._cleanup_in_progress
 
     def _may_restart_helper(self) -> bool:
@@ -1162,6 +1186,7 @@ class AudioRecorder:
         try:
             stalled = proc.returncode is None
             if stalled:
+                self._recovering = True
                 # 정지 가능한 헬퍼에는 헤더 마감을 요청한다. 무음 프레임은 이 경로에 오지 않는다.
                 with contextlib.suppress(FFmpegRecordError):
                     await self._terminate_one_ffmpeg(proc, "interrupted")
@@ -1194,7 +1219,7 @@ class AudioRecorder:
             ):
                 return False
             assert self._first_frame_at is not None
-            recording.confirm(self._first_frame_at)
+            recording.confirm(self._first_frame_at, self._sample_rate)
             self._recovering = False
             self._interrupted_failure = None
             await self._broadcast_event("recording_duration", self._live_status())
@@ -1206,10 +1231,17 @@ class AudioRecorder:
 
     async def _abort_capture_locked(self, *, _from_guard: bool) -> None:
         """실패를 먼저 알리고 남은 프로세스도 q로 마감하되 모든 원본을 보존한다."""
+        if self._process and self._process.returncode is not None and self._native_capture_drain:
+            await asyncio.wait((self._native_capture_drain,), timeout=0.25)
         failure = self._recording_error_details(self._meeting_id, self._partial_recording_files())
         self._record_zoom_failure(failure)
         if self._interrupted_failure is not None:
-            failure["error"] = f"자동으로 녹음을 재개하지 못했습니다. {failure['error']}"
+            notice = (
+                "자동 재개를 취소했습니다."
+                if self._resume_cancelled
+                else "자동으로 녹음을 재개하지 못했습니다."
+            )
+            failure["error"] = f"{notice} {failure['error']}"
             for key in (
                 "stage",
                 "error_domain",
@@ -1410,7 +1442,7 @@ class AudioRecorder:
             ) from exc
         await self._open_zoom_capture(output)
         assert self._first_frame_at is not None
-        self._zoom_capture.confirm(self._first_frame_at)
+        self._zoom_capture.confirm(self._first_frame_at, self._sample_rate)
 
     async def _open_zoom_capture(self, output: Path) -> None:
         checker = ZoomAudioActivityChecker(self._config.zoom.process_name)
@@ -1704,7 +1736,12 @@ class AudioRecorder:
             if expected_meeting_id and meeting_id and expected_meeting_id != meeting_id:
                 return None, None
             if self._state == RecordingState.IDLE and self._last_recording_error is not None:
-                raise FFmpegRecordError(self._last_recording_error["error"])
+                if (
+                    expected_meeting_id
+                    and expected_meeting_id != self._last_recording_error["meeting_id"]
+                ):
+                    return None, None
+                raise RecordingInterruptedError(self._last_recording_error)
             if self._state != RecordingState.RECORDING:
                 previous = self._last_stop
                 if previous and (
@@ -1755,6 +1792,7 @@ class AudioRecorder:
         """상태 lock을 보유한 채 녹음을 정지한다."""
         self._state = RecordingState.STOPPING
         terminated_cleanly = False
+        reason = None
         try:
             # watcher보다 stop이 lock을 먼저 얻어도 이미 실패한 캡처를 게시하지 않는다.
             reason = self._capture_failure_reason()
@@ -1773,6 +1811,8 @@ class AudioRecorder:
         except (OSError, FFmpegRecordError) as exc:
             await self._await_critical_cleanup(self._abort_capture_locked(_from_guard=_from_guard))
             terminated_cleanly = True  # 실패 정리가 이미 모든 프로세스를 회수했다.
+            if reason is not None and self._last_recording_error is not None:
+                raise RecordingInterruptedError(self._last_recording_error) from exc
             if isinstance(exc, OSError):
                 raise FFmpegRecordError("녹음 파일을 저장하지 못했습니다.") from exc
             raise

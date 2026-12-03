@@ -41,31 +41,33 @@ class SavedRecording(BaseModel):
     gaps: list[RecordingGap]
 
 
-def saved_gaps(audio: Path) -> list[RecordingGap]:
-    """상세 화면에는 시간만 반환한다. 손상된 부속 파일은 회의 열기를 막지 않는다."""
+def saved_recovery(audio: Path) -> tuple[bool, list[RecordingGap]]:
+    """상세 화면에는 부분 복구 여부와 시간만 반환한다. 손상된 부속 파일은 회의 열기를 막지 않는다."""
     path = audio.with_suffix(".recovery.json")
     try:
         if path.lstat().st_size > 256 * 1024:
-            return []
+            return False, []
         data = json.loads(read_text_no_follow(path))
         if not isinstance(data, dict) or data.get("version") != 1:
-            return []
+            return False, []
         gaps = data.get("gaps")
         if not isinstance(gaps, list):
-            return []
+            return False, []
         result: list[RecordingGap] = []
         for item in gaps:
             if not isinstance(item, dict):
-                return []
+                return False, []
             start, end = item.get("start_seconds"), item.get("end_seconds")
-            if not all(type(v) in (int, float) and math.isfinite(v) for v in (start, end)):
-                return []
-            if start is None or end is None or not 0 <= start < end:
-                return []
+            if not isinstance(start, (int, float)) or not isinstance(end, (int, float)):
+                return False, []
+            if isinstance(start, bool) or isinstance(end, bool):
+                return False, []
+            if not (math.isfinite(start) and math.isfinite(end) and 0 <= start < end):
+                return False, []
             result.append(RecordingGap(start_seconds=start, end_seconds=end))
-        return result
+        return data.get("partial") is True, result
     except (OSError, ValueError, OverflowError, RecursionError):
-        return []
+        return False, []
 
 
 def _pending(config: Any) -> dict[str, tuple[Path, PendingRecording]]:
@@ -111,6 +113,7 @@ def _recover(config: Any, key: str) -> SavedRecording:
         saved = merge_recording_parts(
             manifest,
             target,
+            partial=True,
             short_recorded_at=(started or datetime.now()).astimezone()
             if item.short_recording
             else None,

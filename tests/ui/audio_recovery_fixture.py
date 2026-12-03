@@ -76,6 +76,7 @@ class AudioRecoveryFixture:
         self.capture_status: str | None = None
         self.stop_posts = 0
         self.recoverable: list[dict[str, Any]] = []
+        self.partial_recording = False
         self.recording_gaps: list[dict[str, float]] = []
         self.mic = self.mic_state(mic_status)
         self.recording: dict[str, Any] = {"is_recording": False, "state": "idle"}
@@ -257,6 +258,15 @@ class AudioRecoveryFixture:
             return 200, {"acknowledged": matched}
         if path == "/api/recording/stop":
             self.stop_posts += 1
+            if self.recording.get("state") == "recovering":
+                failure = {
+                    **self.failure(),
+                    "phase": "capture",
+                    "stage": "frame_stall",
+                    "error": "자동 재개를 취소했습니다.",
+                }
+                self.recording = {"state": "idle", "is_recording": False, "last_error": failure}
+                return 409, {"detail": failure["error"], "recording_error": failure}
             if self.stop_error:
                 return 500, {"detail": "녹음 저장 오류"}
             return 200, {"status": "ok", **self.finish()}
@@ -288,7 +298,11 @@ class AudioRecoveryFixture:
         if path == "/api/meetings":
             return 200, {"meetings": [meeting], "total": 1}
         if path == f"/api/meetings/{MEETING_ID}":
-            return 200, {**meeting, "recording_gaps": self.recording_gaps}
+            return 200, {
+                **meeting,
+                "partial_recording": self.partial_recording,
+                "recording_gaps": self.recording_gaps,
+            }
         if path.endswith("/summary"):
             return 404, {"detail": "합성 요약 없음"}
         if path.endswith("/pipeline-state"):

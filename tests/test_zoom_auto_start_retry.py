@@ -341,7 +341,10 @@ async def test_manual_stop_cancels_only_matching_resume_before_waiting_for_recor
                 client.post("/api/recording/stop", json={"meeting_id": requested[target]})
             )
             await asyncio.wait_for(entered.wait(), 1)
-            assert not pending.done()
+            if target == "previous":
+                assert (await asyncio.wait_for(asyncio.shield(pending), 1)).status_code == 409
+            else:
+                assert not pending.done()
             interrupted = recorder._first_audio_levels.is_set()
             recorder._recovering = False
         response = await pending

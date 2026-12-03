@@ -180,8 +180,48 @@ async def test_stop_interrupts_frame_wait_and_never_claims_unverified_segment(ca
     with pytest.raises(FFmpegRecordError):
         await asyncio.wait_for(call.rec.stop_recording(), 4)
     assert not call.rec.is_recording and call.rec._process is None
+    assert "자동 재개를 취소" in call.rec.get_status()["last_error"]["error"]
     assert [part.confirmed for part in load_recording_parts(call.manifest)] == [True, False]
     call.complete.assert_not_awaited()
+
+
+@pytest.mark.parametrize("cancel_watchdog", [False, True])
+async def test_interrupting_identity_check_releases_lock_and_preserves_first_diagnostic(
+    call: Any, cancel_watchdog: bool
+):
+    entered = asyncio.Event()
+
+    async def blocked(_session):
+        entered.set()
+        await asyncio.Event().wait()
+
+    call.verify.side_effect = blocked
+    await call.start()
+    watchdog = call.rec._capture_watchdog_task
+    call.fail(1)
+    await asyncio.wait_for(entered.wait(), 3)
+    if cancel_watchdog:
+        watchdog.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(watchdog, 2)
+    else:
+        with pytest.raises(FFmpegRecordError):
+            await asyncio.wait_for(call.rec.stop_recording(), 2)
+    assert not call.rec.is_recording and call.rec._process is None
+    assert len(call.paths) == 1 and call.paths[0].exists()
+    assert call.rec.get_status()["last_error"]["error_code"] == 7
+    assert len(pending_recording_manifests(call.rec._temp_dir)) == 1
+
+
+async def test_live_helper_with_stalled_frames_is_closed_before_new_process(call: Any):
+    await call.start()
+    old = call.rec._process
+    call.rec._audio_levels_at = call.rec._capture_started_at = 0.0
+    await _until(lambda: bool(call.rec.get_status()["gaps"]))
+    assert old.returncode == 0 and old is not call.rec._process
+    assert load_recording_parts(call.manifest)[0].failure["stage"] == "frame_stall"
+    await call.rec.stop_recording()
+    call.complete.assert_awaited_once()
 
 
 async def test_failed_join_keeps_originals_and_emits_no_completion(

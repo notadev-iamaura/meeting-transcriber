@@ -725,7 +725,7 @@ def _mp3_playback_limit(path: Path, measured: float) -> float:
 
         with sf.SoundFile(str(path)) as stream:
             if stream.format == "MP3" and stream.frames > 0 and stream.samplerate > 0:
-                return min(measured, stream.frames / stream.samplerate)
+                return min(measured, int(stream.frames) / int(stream.samplerate))
     except (ImportError, OSError, RuntimeError, ValueError):
         pass
     return measured

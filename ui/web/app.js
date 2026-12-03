@@ -214,7 +214,7 @@
             var detail = errorData.detail || getHttpErrorMessage(response.status);
             var err = new Error(detail);
             err.status = response.status;
-            if (endpoint === "/recording/start") err.recordingError = errorData.recording_error;
+            if (errorData.recording_error) err.recordingError = errorData.recording_error;
             throw err;
         }
         // 204 No Content 등 body 가 없는 응답 처리

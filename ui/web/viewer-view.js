@@ -1868,8 +1868,10 @@
                 App.safeText(els.meetingStatus, App.getStatusLabel(data));
 
                 var gaps = App.formatRecordingGaps(data.recording_gaps);
-                els.recordingGaps.hidden = !gaps;
-                els.recordingGaps.textContent = gaps ? gaps + ". 재생 시각을 맞추기 위해 이 구간은 무음으로 저장했습니다." : "";
+                var notice = data.partial_recording ? "중단된 녹음에서 복구한 파일입니다. 마지막 저장 시점 이후의 음성은 포함되지 않습니다." : "";
+                if (gaps) notice += (notice ? " " : "") + gaps + ". 재생 시각을 맞추기 위해 이 구간은 무음으로 저장했습니다.";
+                els.recordingGaps.hidden = !notice;
+                els.recordingGaps.textContent = notice;
 
                 var audioLabel = App.getFileName(data.audio_path);
                 if (data.audio_expired_at) {

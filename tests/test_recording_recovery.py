@@ -59,7 +59,7 @@ def test_merge_preserves_samples_gap_and_first_failure_after_retry(tmp_path: Pat
     with pytest.raises(OSError, match="interrupted"):
         merge_recording_parts(journal, target, before_publish=interrupted)
     assert not target.exists() and first.exists() and second.exists()
-    result = merge_recording_parts(journal, target.with_name("retry.wav"))
+    result = merge_recording_parts(journal, target.with_name("retry.wav"), partial=True)
     assert result.path == target
     assert result.captured_seconds == 1.5 and result.duration_seconds == 1.75
     assert result.gaps == ((1.0, 1.25),)
@@ -150,3 +150,17 @@ def test_short_recovery_keeps_retention_receipt(tmp_path: Path) -> None:
     assert result.path == target and target.is_file() and not path.exists()
     (receipt,) = target.parent.glob(".recap-short-*.json")
     assert json.loads(receipt.read_text())["audio"]["path"] == str(target)
+
+
+def test_replaced_after_listing_is_neither_published_nor_deleted(tmp_path: Path) -> None:
+    path = tmp_path / "meeting_20261203_142800.wav"
+    path.write_bytes(_wav_header(16000, 0) + bytes(4))
+    (journal,) = pending_recording_manifests(tmp_path)
+    replacement = tmp_path / "replacement.wav"
+    replacement.write_bytes(_wav_header(16000, 0) + b"abcd")
+    replacement.replace(path)
+    target = tmp_path / "input" / "merged.wav"
+    assert not pending_recording_manifests(tmp_path)
+    with pytest.raises(OSError, match="교체"):
+        merge_recording_parts(journal, target)
+    assert path.read_bytes().endswith(b"abcd") and not target.exists()
