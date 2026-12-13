@@ -346,16 +346,31 @@ class Merger:
         # STT 세그먼트를 시간순으로 정렬
         sorted_stt_segments = sorted(transcript.segments, key=lambda s: s.start)
         check = None
+        boundaries: dict[int, set[int]] = {}
+        replies: list[float] = []
         windows = getattr(transcript, "echo_windows", None)
         if separate_mic_track and isinstance(windows, list) and echo_folds is not None:
             check = ChannelComparison(
                 [
                     s
                     for s in sorted_stt_segments
-                    if s.speaker != SELF_SPEAKER and s.text.strip() and s.end > s.start
+                    if s.speaker not in {SELF_SPEAKER, REVIEW_SPEAKER}
+                    and s.text.strip()
+                    and s.end > s.start
                 ],
                 windows,
             )
+            # 원래 행 내부의 공백에서 복원한 짧은 응답은 독립적으로 표시한다.
+            # 원래 두 행의 이웃 관계가 그 응답 때문에 끊기면 안 된다.
+            mic = [
+                s
+                for s in sorted_stt_segments
+                if s.speaker == SELF_SPEAKER and not getattr(s, "recovered_reply", False)
+            ]
+            replies = [
+                s.start for s in sorted_stt_segments if getattr(s, "recovered_reply", False)
+            ]
+            boundaries = check.boundary_folds(mic, getattr(transcript, "mic_boundary_seconds", 0))
 
         utterances: list[MergedUtterance] = []
 
@@ -377,9 +392,14 @@ class Merger:
                 )
                 continue
 
+            if separate_mic_track and stt_seg.speaker == REVIEW_SPEAKER:
+                utterances.append(
+                    MergedUtterance(stt_seg.text, REVIEW_SPEAKER, stt_seg.start, stt_seg.end)
+                )
+                continue
             if separate_mic_track and stt_seg.speaker == SELF_SPEAKER:
                 if check is not None and echo_folds is not None:
-                    for part in check.split(stt_seg):
+                    for part in check.split(stt_seg, boundaries.get(id(stt_seg)), replies):
                         if part.decision == "fold":
                             echo_folds.append(
                                 {"text": part.text, "start": part.start, "end": part.end}

@@ -14,7 +14,12 @@ from config import AppConfig, PathsConfig
 from core.model_manager import ModelLoadManager
 from core.pipeline import InvalidInputError, PipelineManager
 from core.recording_channels import RECORDING_TRACK_COMMENT, PreparedRecordingTrack
-from steps.transcriber import Transcriber, TranscriptResult, TranscriptSegment
+from steps.transcriber import (
+    ModelNotAvailableError,
+    Transcriber,
+    TranscriptResult,
+    TranscriptSegment,
+)
 
 
 @pytest.fixture
@@ -122,3 +127,62 @@ async def test_probe_timeout_uses_only_batch_duration_and_leaves_normal_stt_unch
         backend.await_args.kwargs["timeout_override"]
         == config.pipeline.dynamic_timeout_max_seconds
     )
+
+
+@pytest.mark.parametrize(
+    "condition", ["accepted", "timeout", "unavailable", "cancel", "disabled", "whisper"]
+)
+async def test_short_reply_preserves_primary_checkpoint(
+    recording: tuple[PipelineManager, Path, Path], monkeypatch: pytest.MonkeyPatch, condition: str
+) -> None:
+    """기본 전사를 먼저 저장하고 취소·타임아웃·재개 때 문장을 중복 추가하지 않는다."""
+    pipeline, audio, cp = recording
+    cfg = pipeline._config
+    settings = cfg.recording.split_track_processing
+    settings.echo_suppression = True
+    if condition == "disabled":
+        settings.short_reply_limit = 0
+    if condition == "whisper":
+        cfg.stt.model_name = "mlx-community/whisper-large-v3-turbo"
+
+    def extract(*_args: object, evidence: list, **_kwargs: object) -> dict[int, Path]:
+        evidence.extend([(0, 1, 0.03), (1, 2, 0.03)])
+        return {0: audio, 1: audio}
+
+    monkeypatch.setattr("core.pipeline.extract_recording_tracks", extract)
+    monkeypatch.setattr(
+        "core.pipeline.prepare_recording_track",
+        lambda path, *_: PreparedRecordingTrack(path, (0, 2), -24, ((0, 2),), ((0, 2),)),
+    )
+    primary = AsyncMock(
+        side_effect=[
+            TranscriptResult(
+                [TranscriptSegment(text, 0, 2)], text, "ko", str(audio), model=cfg.stt.model_name
+            )
+            for text in ("마이크", "상대")
+        ]
+    )
+    monkeypatch.setattr(pipeline, "_transcribe_wav", primary)
+
+    async def confirm(*_args: object) -> list[TranscriptSegment]:
+        assert TranscriptResult.from_checkpoint(cp).full_text == "마이크 상대"
+        if condition == "timeout":
+            raise TimeoutError
+        if condition == "unavailable":
+            raise ModelNotAvailableError("보조 추론을 시작할 수 없음")
+        if condition == "cancel":
+            raise asyncio.CancelledError
+        return [TranscriptSegment("네", 0.6, 0.8, speaker="나", recovered_reply=True)]
+
+    recover = AsyncMock(side_effect=confirm)
+    monkeypatch.setattr(pipeline, "_recover_replies", recover)
+    if condition == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await pipeline._run_step_transcribe(audio, cp)
+    else:
+        await pipeline._run_step_transcribe(audio, cp)
+    saved = await pipeline._run_step_transcribe(audio, cp)
+    assert [s.text for s in saved.segments if not s.recovered_reply] == ["마이크", "상대"]
+    assert sum(s.recovered_reply for s in saved.segments) == int(condition == "accepted")
+    assert primary.await_count == 2
+    assert recover.await_count == int(condition not in {"disabled", "whisper"})

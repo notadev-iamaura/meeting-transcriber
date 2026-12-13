@@ -22,11 +22,11 @@ import logging
 import os
 import stat
 import unicodedata
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from config import AppConfig, get_config
 from core.audio_quality import (
@@ -46,6 +46,9 @@ from core.whisper_backend import (
     ThreadBoundSTTBackend,
     ThreadBoundWhisperBackend,
 )
+
+if TYPE_CHECKING:
+    from core.short_replies import ReplyClip
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +72,8 @@ class TranscriptSegment:
     no_speech_prob: float = 0.0
     speaker: str | None = None
     words: list[TimedWord] = field(default_factory=list)
+    recovered_reply: bool = False
+    replay_dominant: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """딕셔너리로 변환한다 (JSON 직렬화용).
@@ -84,6 +89,8 @@ class TranscriptSegment:
             "no_speech_prob": self.no_speech_prob,
             "speaker": self.speaker,
             **({"words": self.words} if self.words else {}),
+            **({"recovered_reply": True} if self.recovered_reply else {}),
+            **({"replay_dominant": True} if self.replay_dominant else {}),
         }
 
 
@@ -106,6 +113,7 @@ class TranscriptResult:
     model: str = ""
     separate_mic_track: bool = False
     echo_windows: list[tuple[float, float, float]] | None = None
+    mic_boundary_seconds: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         """딕셔너리로 변환한다 (JSON 직렬화/체크포인트 저장용).
@@ -122,6 +130,11 @@ class TranscriptResult:
             "model": self.model,
             **({"separate_mic_track": True} if self.separate_mic_track else {}),
             **({"echo_windows": self.echo_windows} if self.echo_windows is not None else {}),
+            **(
+                {"mic_boundary_seconds": self.mic_boundary_seconds}
+                if self.mic_boundary_seconds
+                else {}
+            ),
         }
 
     def save_checkpoint(self, output_path: Path) -> None:
@@ -154,6 +167,7 @@ class TranscriptResult:
             data = json.load(f)
 
         segments = [TranscriptSegment(**seg) for seg in data.get("segments", [])]
+        boundary = data.get("mic_boundary_seconds", 0)
 
         return cls(
             segments=segments,
@@ -164,6 +178,9 @@ class TranscriptResult:
             model=data.get("model", ""),
             separate_mic_track=data.get("separate_mic_track") is True,
             echo_windows=restore_echo_windows(data.get("echo_windows")),
+            mic_boundary_seconds=(
+                float(boundary) if type(boundary) in (int, float) and 0 < boundary <= 0.5 else 0.0
+            ),
         )
 
 
@@ -420,6 +437,24 @@ class Transcriber:
 
             return ThreadBoundCohereBackend(load_cohere)
         return ThreadBoundWhisperBackend(self._load_whisper_module)
+
+    async def recognize_short_replies(
+        self, clips: list[ReplyClip], should_cancel: Callable[[], bool] | None
+    ) -> list[TranscriptSegment]:
+        """선택된 로컬 Cohere의 전용 스레드에서만 짧은 응답을 추가 확인한다."""
+        from core.short_replies import recognize_reply
+
+        if not clips or self._engine != "cohere" or self._config.stt.provider != "local":
+            return []
+        results = []
+        async with self._manager.acquire(self._engine, self._load_backend) as backend:
+            for clip in clips:
+                if should_cancel is not None and should_cancel():
+                    raise asyncio.CancelledError("사용자가 전사를 취소했습니다.")
+                segment = await await_native_inference(recognize_reply, backend, clip)
+                if segment is not None:
+                    results.append(segment)
+        return results
 
     def _load_whisper_module(self) -> Any:
         """mlx_whisper 모듈을 임포트하여 반환한다.

@@ -57,6 +57,7 @@ from core.recording_channels import (
     SELF_SPEAKER,
     SYSTEM_CHANNEL,
     PreparedRecordingTrack,
+    dominant_mic_rows,
     extract_recording_tracks,
     has_separate_mic_track,
     prepare_recording_track,
@@ -1785,6 +1786,7 @@ class PipelineManager:
         from steps.transcriber import (
             EmptyTranscriptError,
             LowVolumeAudioError,
+            TranscriptionError,
             TranscriptResult,
             TranscriptSegment,
         )
@@ -1917,6 +1919,16 @@ class PipelineManager:
                         "마이크와 시스템 오디오에서 전사할 발화를 찾지 못했습니다."
                     )
                 segments.sort(key=lambda segment: (segment.start, segment.end))
+                if evidence and SYSTEM_CHANNEL in prepared:
+                    from core.nightly_window import finish_started_write
+
+                    rows = await finish_started_write(
+                        asyncio.to_thread(
+                            dominant_mic_rows, wav_path, wav_identity, segments, evidence
+                        )
+                    )
+                    for index in rows:
+                        segments[index] = replace(segments[index], replay_dominant=True)
                 transcript = TranscriptResult(
                     segments=segments,
                     full_text=" ".join(segment.text for segment in segments).strip(),
@@ -1926,10 +1938,53 @@ class PipelineManager:
                     model=selected_model,
                     separate_mic_track=True,
                     echo_windows=evidence,
+                    mic_boundary_seconds=settings.mic_boundary_seconds if evidence else 0.0,
                 )
                 if checkpoint_path is not None and self._checkpoint_enabled:
                     self._assert_input_identity(wav_path, wav_identity)
                     self._save_result_checkpoint(transcript, checkpoint_path)
+                if (
+                    evidence
+                    and settings.short_reply_limit
+                    and settings.speech_verification
+                    and MIC_CHANNEL in prepared
+                    and SYSTEM_CHANNEL in prepared
+                    and self._config.stt.language.split("-")[0].lower() == "ko"
+                    and local_stt_engine(selected_model) == "cohere"
+                ):
+                    if should_cancel is not None and should_cancel():
+                        raise asyncio.CancelledError("사용자가 전사를 취소했습니다.")
+                    try:
+                        additions = await asyncio.wait_for(
+                            self._recover_replies(
+                                transcript, tracks, selected_model, should_cancel
+                            ),
+                            timeout=min(
+                                self._config.stt.transcribe_timeout_seconds,
+                                _MIC_REVIEW_TIMEOUT_CAP_SECONDS,
+                            ),
+                        )
+                    except (
+                        OSError,
+                        ValueError,
+                        RuntimeError,
+                        ImportError,
+                        TranscriptionError,
+                    ) as exc:
+                        logger.warning(f"마이크 응답 보완 보류 ({type(exc).__name__})")
+                        additions = []
+                    self._assert_input_identity(wav_path, wav_identity)
+                    if additions:
+                        ordered = sorted(
+                            [*segments, *additions], key=lambda row: (row.start, row.end)
+                        )
+                        transcript = replace(
+                            transcript,
+                            segments=ordered,
+                            full_text=" ".join(s.text for s in ordered).strip(),
+                        )
+                        if checkpoint_path is not None and self._checkpoint_enabled:
+                            self._save_result_checkpoint(transcript, checkpoint_path)
                 # 두 채널의 본 전사를 마친 뒤에만 추가 추론한다. 후보가 많은 회의는
                 # 사용자가 상세 화면에서 검사를 요청할 수 있다.
                 if 0 < len(short_candidates) <= _MIC_REVIEW_BATCH_SIZE:
@@ -1957,6 +2012,35 @@ class PipelineManager:
                         logger.warning("짧은 마이크 발화 대조 보류 (%s)", type(exc).__name__)
 
         return transcript
+
+    async def _recover_replies(
+        self,
+        transcript: Any,
+        tracks: dict[int, Path],
+        model: str,
+        should_cancel: Callable[[], bool] | None,
+    ) -> list[Any]:
+        """기본 전사 저장 후, 같은 모델과 같은 임시 채널로만 응답을 확인한다."""
+        from core.nightly_window import finish_started_write
+        from core.short_replies import find_reply_clips
+        from steps.transcriber import Transcriber
+
+        clips = await finish_started_write(
+            asyncio.to_thread(
+                find_reply_clips,
+                transcript,
+                tracks[MIC_CHANNEL],
+                tracks[SYSTEM_CHANNEL],
+                self._config.recording.split_track_processing.short_reply_limit,
+            )
+        )
+        if not clips:
+            return []
+        stt = self._config.stt.model_copy(update={"provider": "local", "model_name": model})
+        config = self._config.model_copy(update={"stt": stt})
+        return await Transcriber(config, self._model_manager).recognize_short_replies(
+            clips, should_cancel
+        )
 
     async def _verify_short_mic_gaps(
         self,
