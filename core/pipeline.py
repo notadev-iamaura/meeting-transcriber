@@ -62,6 +62,7 @@ from core.recording_channels import (
     prepare_recording_track,
 )
 from core.retry_policy import should_retry
+from core.stt_model_registry import COHERE_MODEL, local_stt_engine
 from steps.transcriber import (
     AudioAdmissionError,
     AudioFileIdentity,
@@ -1359,6 +1360,7 @@ class PipelineManager:
             audio_path=audio_path,
             total_corrected=0,
             total_failed=0,
+            echo_folds=getattr(merged_result, "echo_folds", []),
         )
 
     def _validate_input(self, audio_path: Path) -> AudioFileIdentity:
@@ -1712,11 +1714,11 @@ class PipelineManager:
             else getattr(
                 self._config.stt,
                 "model_name",
-                "mlx-community/whisper-large-v3-turbo",
+                COHERE_MODEL,
             )
         )
         if not isinstance(selected_model, str) or not selected_model:
-            selected_model = "mlx-community/whisper-large-v3-turbo"
+            selected_model = COHERE_MODEL
         if selected_provider not in {"local", "openai"}:
             raise InvalidInputError(
                 "지원하지 않는 전사 provider입니다.",
@@ -1820,6 +1822,10 @@ class PipelineManager:
         language = self._config.stt.language
         settings = self._config.recording.split_track_processing
         quality = self._config.audio_quality
+        evidence: list[tuple[float, float, float]] | None = (
+            [] if settings.cross_check_words and settings.echo_suppression else None
+        )
+        gain_guard: list[tuple[float, float]] = []
         minimum_dbfs = (
             quality.min_mean_volume_db if quality.enabled else settings.speech_floor_dbfs
         )
@@ -1831,6 +1837,8 @@ class PipelineManager:
                 (MIC_CHANNEL, SYSTEM_CHANNEL),
                 wav_identity,
                 echo_settings=settings,
+                evidence=evidence,
+                gain_guard=gain_guard,
             )
             prepared = {}
             record_mic("no_speech", False)
@@ -1838,7 +1846,13 @@ class PipelineManager:
                 if should_cancel is not None and should_cancel():
                     raise asyncio.CancelledError("사용자가 전사를 취소했습니다.")
                 track = await asyncio.to_thread(
-                    prepare_recording_track, track_path, settings, minimum_dbfs
+                    prepare_recording_track,
+                    track_path,
+                    settings,
+                    minimum_dbfs,
+                    **(
+                        {"gain_guard": gain_guard} if gain_guard and channel == MIC_CHANNEL else {}
+                    ),
                 )
                 if track is not None:
                     prepared[channel] = track
@@ -1847,7 +1861,7 @@ class PipelineManager:
                 else:
                     logger.info(f"전사할 활성 음성 구간 없음: 채널={channel}")
             async with self._model_manager.residency_scope(
-                "whisper", reuse_key=selected_model, inherit_active=True
+                local_stt_engine(selected_model), reuse_key=selected_model, inherit_active=True
             ):
                 for channel, track in prepared.items():
                     if should_cancel is not None and should_cancel():
@@ -1911,6 +1925,7 @@ class PipelineManager:
                     provider="local",
                     model=selected_model,
                     separate_mic_track=True,
+                    echo_windows=evidence,
                 )
                 if checkpoint_path is not None and self._checkpoint_enabled:
                     self._assert_input_identity(wav_path, wav_identity)
@@ -1976,7 +1991,7 @@ class PipelineManager:
         if not candidates:
             return confirmed, segments
         async with self._model_manager.residency_scope(
-            "whisper", reuse_key=model, inherit_active=True
+            local_stt_engine(model), reuse_key=model, inherit_active=True
         ):
             for offset in range(0, len(candidates), _MIC_REVIEW_BATCH_SIZE):
                 batch = candidates[offset : offset + _MIC_REVIEW_BATCH_SIZE]
@@ -2133,12 +2148,15 @@ class PipelineManager:
         try:
             from steps.hallucination_filter import filter_hallucinations
 
-            if prepared_track is not None:
-                filtered_segments, removed = filter_hallucinations(
-                    result.segments, self._config, speech_intervals=prepared_track.speech_intervals
-                )
-            else:
-                filtered_segments, removed = filter_hallucinations(result.segments, self._config)
+            filtered_segments, removed = filter_hallucinations(
+                result.segments,
+                self._config,
+                speech_intervals=prepared_track.speech_intervals
+                if prepared_track is not None
+                else (),
+                whole_segment_repetition_only=selected_provider == "local"
+                and local_stt_engine(selected_model) == "cohere",
+            )
             result.segments = filtered_segments
             if removed:
                 # 환각 제거 시 전체 텍스트 재구성
@@ -3145,12 +3163,12 @@ class PipelineManager:
                 configured_model = getattr(
                     self._config.stt,
                     "model_name",
-                    "mlx-community/whisper-large-v3-turbo",
+                    COHERE_MODEL,
                 )
                 state.stt_model = (
                     configured_model
                     if isinstance(configured_model, str) and configured_model
-                    else "mlx-community/whisper-large-v3-turbo"
+                    else COHERE_MODEL
                 )
             stt_selection_initialized = True
         if state.stt_provider not in {"local", "openai"}:

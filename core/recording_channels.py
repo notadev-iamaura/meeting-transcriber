@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from core.channel_attribution import EchoWindow, replay_windows, stable_short_path
+
 if TYPE_CHECKING:
     import numpy as np
     import torch
@@ -116,6 +118,8 @@ def extract_recording_tracks(
     expected_identity: AudioFileIdentity,
     *,
     echo_settings: SplitTrackProcessingConfig | None = None,
+    evidence: list[EchoWindow] | None = None,
+    gain_guard: list[tuple[float, float]] | None = None,
 ) -> dict[int, Path]:
     """원래 시간을 유지해 채널을 분리하고, 요청된 마이크 사본에만 누설을 줄인다."""
     import numpy as np
@@ -176,10 +180,35 @@ def extract_recording_tracks(
                 # 원래의 초 단위 격자를 지켜 파일 끝의 불완전한 20ms 무음 프레임도 보호한다.
                 extended_left = (right // source.samplerate - 12) * source.samplerate
                 left = max(0, min(local_left, extended_left))
-                ref_start = max(0, left - delay)
+                adaptive = bool(echo_settings and echo_settings.adaptive_echo_delay)
+                history = delay
+                ref_start = max(0, left - history)
                 source.seek(ref_start)
                 audio = source.read(right - ref_start, dtype="float32", always_2d=True)
-                reference = np.pad(audio[:, SYSTEM_CHANNEL], (delay - (left - ref_start), 0))
+                reference = np.pad(audio[:, SYSTEM_CHANNEL], (history - (left - ref_start), 0))
+                raw_mic = audio[start - ref_start : stop - ref_start, MIC_CHANNEL]
+                local_delay = min(delay, round(source.samplerate * 0.28)) if adaptive else delay
+                if evidence is not None or history > local_delay:
+                    windows = replay_windows(
+                        raw_mic,
+                        reference[start - left : stop - left + history],
+                        source.samplerate,
+                        start,
+                    )
+                    if evidence is not None:
+                        evidence.extend(windows)
+                    if history > local_delay and stable_short_path(
+                        windows, local_delay / source.samplerate
+                    ):
+                        # 채널 전환이 블록 끝에 걸치면 다음 블록의 문맥도 확인한다.
+                        contextual_windows = replay_windows(
+                            audio[left - ref_start :, MIC_CHANNEL],
+                            reference,
+                            source.samplerate,
+                            left,
+                        )
+                        if stable_short_path(contextual_windows, local_delay / source.samplerate):
+                            reference = reference[history - local_delay :]
                 # 긴 문맥의 경로가 현재 출력에서 확인되지 않으면 최근 장치 전환을 고려해
                 # 가까운 문맥으로 다시 맞춘다. 두 후보 모두 실제 출력에서도 검증한다.
                 analysis_starts = (left, local_left) if left < local_left else (left,)
@@ -194,6 +223,22 @@ def extract_recording_tracks(
                     if applied:
                         break
                 block = audio[start - ref_start : stop - ref_start]
+                if applied and gain_guard is not None:
+                    # 잔차가 원음보다 40dB 이상 작고 활동 하한 부근일 때만 증폭을 보류한다.
+                    width = max(1, round(source.samplerate * 0.02))
+                    before = _frame_power(raw_mic, width)
+                    after = _frame_power(
+                        cleaned[start - analysis_left : stop - analysis_left], width
+                    )
+                    guard = (before > 1e-6) & (after * 10000 < before) & (after < 1e-6)
+                    edges = np.flatnonzero(np.diff(guard, prepend=False, append=False))
+                    gain_guard.extend(
+                        (
+                            (start + int(i) * width) / source.samplerate,
+                            (start + int(j) * width) / source.samplerate,
+                        )
+                        for i, j in edges.reshape(-1, 2)
+                    )
                 # PCM16으로 내림 저장할 때 FFT 수치 오차가 1 LSB의 잡음이 되지 않게 한다.
                 block[:, MIC_CHANNEL] = (
                     np.rint(cleaned[start - analysis_left : stop - analysis_left] * 32768) / 32768
@@ -257,7 +302,11 @@ def _active_ranges(
 
 
 def prepare_recording_track(
-    path: Path, settings: SplitTrackProcessingConfig, minimum_dbfs: float
+    path: Path,
+    settings: SplitTrackProcessingConfig,
+    minimum_dbfs: float,
+    *,
+    gain_guard: list[tuple[float, float]] | None = None,
 ) -> PreparedRecordingTrack | None:
     """발화가 있는 순간을 기준으로 음량을 보정하고 무음 건너뛰기 범위를 만든다."""
     import numpy as np
@@ -299,8 +348,12 @@ def prepare_recording_track(
             ) as output,
         ):
             gain = 10 ** (gain_db / 20)
-            for samples in audio.blocks(blocksize=65536, dtype="float32"):
-                output.write(np.clip(samples * gain, -0.98, 0.98))
+            gains = np.full(len(powers), gain, dtype=np.float32)
+            for left, right in gain_guard or ():
+                gains[round(left * rate / frame) : round(right * rate / frame)] = 1
+            for i, samples in enumerate(audio.blocks(blocksize=frame * 1024, dtype="float32")):
+                factors = np.repeat(gains[i * 1024 : (i + 1) * 1024], frame)[: len(samples)]
+                output.write(np.clip(samples * factors, -0.98, 0.98))
         path = normalized
     verified_speech: tuple[tuple[float, float], ...] = ()
     review_speech: list[tuple[float, float]] = []

@@ -515,7 +515,7 @@ def test_manual_imported_model_is_active_after_activate(
     monkeypatch.setattr("core.stt_model_downloader.get_manual_import_dir", _fake_manual_dir)
 
     # config.stt.model_name 에 수동 임포트 절대 경로가 저장된 상태 시뮬레이션
-    # (실제 activate 엔드포인트가 get_effective_model_path 로 이 값을 쓴다)
+    # 이전 버전의 activate 엔드포인트가 저장한 값도 계속 지원한다.
     active_path_on_disk = str(manual_dir)
     config = SimpleNamespace(stt=SimpleNamespace(model_name=active_path_on_disk))
 

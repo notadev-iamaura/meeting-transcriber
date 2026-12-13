@@ -3350,7 +3350,7 @@ class TestTranscribeMeetingEndpoint:
         queue.queue_failed_job.assert_called_once_with(
             1,
             stt_provider="local",
-            stt_model="mlx-community/whisper-large-v3-turbo",
+            stt_model="mlx-community/cohere-transcribe-2.0-bf16",
         )
         queue.force_set_status.assert_not_called()
         queue.update_status.assert_not_called()
@@ -3448,7 +3448,7 @@ class TestTranscribeMeetingEndpoint:
             1,
             "",
             stt_provider="local",
-            stt_model="mlx-community/whisper-large-v3-turbo",
+            stt_model="mlx-community/cohere-transcribe-2.0-bf16",
         )
 
     def test_transcribe_OpenAI동의누락은_Keychain과_회의조회전에_거부한다(
@@ -3649,7 +3649,7 @@ class TestTranscribeMeetingEndpoint:
             1,
             "",
             stt_provider="local",
-            stt_model="mlx-community/whisper-large-v3-turbo",
+            stt_model="mlx-community/cohere-transcribe-2.0-bf16",
         )
 
     def test_transcribe_동시queue_CAS경합은_409로_수렴한다(self, tmp_path: Path) -> None:

@@ -313,6 +313,10 @@ def _build_context_text(results: list[SearchResult]) -> str:
             f"시간: {time_str}\n"
             f"{result.text}"
         )
+        if "화자 확인 필요" in result.speakers or "[화자 확인 필요]" in result.text:
+            context_parts.append(
+                "화자 확인 필요 발언의 1인칭 약속은 담당자 미확정입니다. 나 또는 앞뒤 화자로 추정하지 마세요."
+            )
         if result.speaker_labels:
             display_mapping = ", ".join(
                 f"{speaker} = {result.speaker_labels[speaker]}"

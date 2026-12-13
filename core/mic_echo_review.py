@@ -57,7 +57,7 @@ def find_mic_echo_review(utterances: Sequence[_Utterance]) -> MicEchoReview:
         if not math.isfinite(row.start) or row.start < 0 or len(row.text) > _MAX_CHARS * 4:
             continue
         speaker = row.speaker.strip()
-        if not speaker or speaker in {"UNKNOWN", "참석자 ?"}:
+        if not speaker or speaker in {"UNKNOWN", "참석자 ?", "화자 확인 필요"}:
             continue
         text = unicodedata.normalize("NFC", row.text).casefold()
         text = "".join(ch for ch in text if ch.isalnum())

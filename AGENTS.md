@@ -212,7 +212,7 @@ HuggingFace·`pip install`·네트워크 호출이 SSL/인증/방화벽/프록�
    - 또는 [`uv`](https://github.com/astral-sh/uv) 같은 대체 패키지 매니저 사용
 3. 해결 안 되면 **원인을 명확히 문서화**하고 작업 중단, 사용자 판단 대기
 
-#### STT 모델 다운로드 실패 시 (3가지 모델 모두 동일)
+#### STT 모델 다운로드 실패 시
 
 앱 내 자동 다운로드가 실패하면, **로컬 양자화를 시도하거나 SSL 우회하지 말고**
 브라우저 다운로드 경로를 이용:
@@ -232,7 +232,7 @@ curl -s http://127.0.0.1:8765/api/stt-models/seastar-medium-4bit/manual-download
 # }
 ```
 
-2) 에이전트는 사용자에게 **URL 2개를 그대로 보여주고** 다음과 같이 안내:
+2) 에이전트는 사용자에게 **해당 모델의 파일 URL을 모두 보여주고** 다음과 같이 안내:
    ```
    자동 다운로드가 실패했어요. 아래 두 URL을 브라우저로 열어 파일을 받으신 후,
    한 폴더(예: ~/Downloads/seastar)에 같이 저장해 주세요:
@@ -266,7 +266,7 @@ curl -s http://127.0.0.1:8765/api/stt-models/seastar-medium-4bit/manual-download
 |---|---|
 | `GET /api/stt-models` | 전체 모델 목록 + 상태 (`ready` / `not_downloaded` / `downloading` / `error`) |
 | `POST /api/stt-models/{id}/download` | 자동 다운로드 시작 (HF snapshot_download) |
-| `GET /api/stt-models/{id}/manual-download-info` | HF 직접 URL 2개 + 타겟 폴더 경로 반환 |
+| `GET /api/stt-models/{id}/manual-download-info` | 모델별 필수 파일의 직접 URL + 타겟 폴더 경로 반환 |
 | `POST /api/stt-models/{id}/import-manual` | `{source_dir: "..."}` 받아서 파일 검증 후 복사 |
 | `POST /api/stt-models/{id}/activate` | `config.yaml` 의 `stt.model_name` 업데이트 |
 
@@ -279,7 +279,7 @@ curl -s http://127.0.0.1:8765/api/stt-models/seastar-medium-4bit/manual-download
 
 | 영역 | 기술 | 디바이스 | 비고 |
 |------|------|---------|------|
-| STT | mlx-whisper — **`whisper-large-v3-turbo` 기본**; 선택적 OpenAI `gpt-4o-transcribe-diarize` | MPS(GPU) / OpenAI | 기본 로컬·자동 cloud fallback 없음. OpenAI는 명시적 동의 시만 음성 업로드 |
+| STT | **Cohere Transcribe 2 BF16 기본** (mlx-audio 0.6.10), 로컬 Whisper 선택 가능. 선택적 OpenAI `gpt-4o-transcribe-diarize` | MPS(GPU) / OpenAI | 기본 로컬·자동 cloud fallback 없음. OpenAI는 명시적 동의 시만 음성 업로드 |
 | 화자분리 | **Senko 기본**, community-1 / speakrs 선택 | CoreML / **community-1 CPU 강제** | `diarization.engine`으로 선택 |
 | LLM | **Gemma 4 E4B 기본** (EXAONE 3.5 / Gemma 4 E2B 선택 가능) — **MLX 기본** (Ollama 선택 가능) | GPU | `config.yaml`의 `llm.mlx_model_name` |
 | 임베딩 | intfloat/multilingual-e5-small (384차원) | MPS(GPU) | query:/passage: 접두사 필수 |
@@ -399,11 +399,12 @@ ollama pull exaone3.5:7.8b-instruct-q4_K_M
 프로덕션 회의 전사 교체 모델로 사용하지 않는다. diarize 모델에는 지원되지 않는
 `language`, `prompt`, `timestamp_granularities` 필드를 보내지 않는다.
 
-**지원 모델 (모두 사전 양자화 HF 배포):**
+**지원 모델 (MLX용 Hugging Face 배포):**
 
 | 모델 ID | 베이스 | CER | WER | RAM | 디스크 | HuggingFace | 추천 |
 |--------|--------|-----|-----|-----|--------|-------------|------|
-| `whisper-large-v3-turbo` ⭐ **(기본)** | Whisper Large-v3 Turbo | — | — | ~2GB | ~1.6GB | [`mlx-community/whisper-large-v3-turbo`](https://huggingface.co/mlx-community/whisper-large-v3-turbo) | **6 회의 벤치마크 1위 — komixv2 대비 CER −16%p** |
+| `cohere-transcribe-2-bf16` **(기본)** | Cohere Transcribe 2 BF16 | 3.98% | 8.84% | MLX 4.38GiB | 4.34GB | [MLX 가중치](https://huggingface.co/mlx-community/cohere-transcribe-2.0-bf16) | 한국어 FLEURS 382건, M4 24GB에서 비교 |
+| `whisper-large-v3-turbo` | Whisper Large-v3 Turbo | — | — | ~2GB | ~1.6GB | [`mlx-community/whisper-large-v3-turbo`](https://huggingface.co/mlx-community/whisper-large-v3-turbo) | **6 회의 벤치마크 1위 — komixv2 대비 CER −16%p** |
 | `komixv2` | Whisper Medium fp16 | 11.88% | 33.26% | 1.88GB | 1.5GB | [`youngouk/whisper-medium-komixv2-mlx`](https://huggingface.co/youngouk/whisper-medium-komixv2-mlx) | 한국어 fine-tune fp16, 환각 최소 |
 | `seastar-medium-4bit` | Medium + Zeroth (4bit) | 1.25% | 3.21% | 1.26GB | 420MB | [`youngouk/seastar-medium-ko-4bit-mlx`](https://huggingface.co/youngouk/seastar-medium-ko-4bit-mlx) | Zeroth 벤치 CER 최저 (단, 회의 환각 위험) |
 | `ghost613-turbo-4bit` | Large-v3-turbo + Zeroth (4bit) | 1.60% | 4.36% | 1.31GB | 442MB | [`youngouk/ghost613-turbo-korean-4bit-mlx`](https://huggingface.co/youngouk/ghost613-turbo-korean-4bit-mlx) | 속도 우선 (단, 회의 환각 위험) |
@@ -411,7 +412,7 @@ ollama pull exaone3.5:7.8b-instruct-q4_K_M
 > ⚠️ **벤치마크 CER vs 실제 회의 품질**
 > CER/WER 수치는 Zeroth 벤치마크(깨끗한 읽기 음성) 기준입니다. 실제 회의
 > 오디오(잡음, 에코, 원거리 마이크, 줌 오디오)에서 6 회의 A/B 테스트를 수행한 결과:
-> - **whisper-large-v3-turbo (현재 기본)**: 회의 음성에서 가장 안정적, komixv2 대비 CER −16%p (`docs/BENCHMARK.md §1`)
+> - **whisper-large-v3-turbo (선택 가능)**: 회의 음성에서 가장 안정적, komixv2 대비 CER −16%p (`docs/BENCHMARK.md §1`)
 > - **komixv2 (fp16)**: 환각 최소, 가독성 양호, 영어 용어 정확
 > - **seastar (4bit)**: 세그먼트 세밀하지만 무음 구간 반복 환각 ("ohn ohn", "네 네 네") 빈번
 > - **ghost613 (4bit)**: 대량 환각 ("옷 옷 옷...", 뉴스 텍스트 삽입) → **실사용 부적합**
@@ -448,7 +449,7 @@ curl -X POST http://127.0.0.1:8765/api/stt-models/seastar-medium-4bit/activate
 - `PUT /api/settings`의 OpenAI 전환과 `POST /api/ab-tests/stt`는
   `external_upload_confirmed`를 서버에서도 검증한다.
 
-**배포 전략:** 모든 모델은 저자가 사전 양자화·업로드한 결과물을 HuggingFace에서 직접 받습니다. 사용자 환경에 `mlx-examples` 같은 추가 의존성이 필요 없고, 다운로드 1회로 완료됩니다. 네트워크·방화벽 이슈가 있는 사용자는 GUI의 "브라우저로 직접 받기" 섹션에서 HF 직접 URL을 받아 수동 다운로드 후 "가져오기"로 설치할 수 있습니다.
+**배포 전략:** 모든 모델은 MLX용으로 변환한 가중치를 HuggingFace에서 직접 받습니다. 사용자 환경에 `mlx-examples` 같은 추가 의존성이 필요 없고, 다운로드 1회로 완료됩니다. 네트워크·방화벽 이슈가 있는 사용자는 GUI의 "브라우저로 직접 받기" 섹션에서 HF 직접 URL을 받아 수동 다운로드 후 "가져오기"로 설치할 수 있습니다.
 
 ---
 
@@ -457,7 +458,7 @@ curl -X POST http://127.0.0.1:8765/api/stt-models/seastar-medium-4bit/activate
 ### 핵심 규칙
 
 1. **한 번에 하나의 대형 모델만 메모리 적재** — `ModelLoadManager` 뮤텍스
-   동기 load/cleanup의 기다림은 서버 루프 밖에서 수행한다. Whisper와 MLX LLM은
+   동기 load/cleanup의 기다림은 서버 루프 밖에서 수행한다. Cohere, Whisper 및 MLX LLM은
    각각 전용 스레드에서 로딩·추론·캐시 정리를 수행하며, 취소 뒤에도 실제 native
    종료까지 모델 admission을 유지한다. `residency_scope`는 모델 재사용 정책만
    설정하고 묶음 전체에 걸쳐 잠금을 잡지 않는다.
@@ -505,12 +506,12 @@ PIPELINE_STEPS 순서:
     │
     ▼
 [2] Transcriber     ──→  TranscriptResult
-    │                     기본: mlx-whisper(MPS), 명시 선택: OpenAI diarized transcription
+    │                     기본 Cohere Transcribe 2 BF16, 선택 가능한 로컬 Whisper와 동의 기반 OpenAI
     ▼
 [3] Diarizer        ──→  DiarizationResult
     │                     OpenAI 단일 청크 재사용 또는 Senko / community-1(CPU) / speakrs
     ▼
-[4] Merger          ──→  MergedResult (시간 겹침 기반 매칭)
+[4] Merger          ──→  MergedResult (단어 시각별 화자 배정, 구형 체크포인트는 구간 기준)
     │
     ▼
 [5] Corrector       ──→  CorrectedResult (설정된 로컬 LLM: Gemma 4 기본 / EXAONE 선택)
@@ -552,7 +553,7 @@ meeting-transcriber/
 │
 ├── steps/                   # 파이프라인 각 단계 (독립 모듈)
 │   ├── audio_converter.py   # ffmpeg 기반 WAV 변환
-│   ├── transcriber.py       # STT (mlx-whisper)
+│   ├── transcriber.py       # 로컬 STT (Cohere / Whisper)
 │   ├── openai_transcriber.py # 명시적 외부 전사 + diarized_json 변환
 │   ├── diarizer.py          # 화자분리 (pyannote, CPU 강제)
 │   ├── merger.py            # 전사+화자 병합 (시간 겹침 매칭)

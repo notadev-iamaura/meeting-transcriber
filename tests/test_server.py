@@ -610,6 +610,25 @@ class TestStaticFiles:
 class TestLifespan:
     """lifespan 이벤트 (startup/shutdown) 테스트."""
 
+    @pytest.mark.parametrize("failure", ["serving", "cleanup"])
+    async def test_error_does_not_skip_queue_shutdown(self, tmp_path: Path, failure: str) -> None:
+        """서버 실행이나 다른 구성요소 정리가 실패해도 큐와 하트비트는 종료한다."""
+        from api.server import create_app
+
+        app = create_app(_make_test_config(tmp_path), runtime_profile="api-test")
+        with pytest.raises(RuntimeError, match="injected failure"):
+            async with app.router.lifespan_context(app):
+                queue = app.state.job_queue.queue
+                heartbeat = app.state.ws_manager._heartbeat_task
+                if failure == "serving":
+                    raise RuntimeError("injected failure")
+                app.state.folder_watcher = AsyncMock()
+                app.state.folder_watcher.stop.side_effect = RuntimeError("injected failure")
+
+        assert not queue._initialized
+        assert not queue._all_conns
+        assert heartbeat.done()
+
     def test_startup시_job_queue_초기화(self, tmp_path: Path) -> None:
         """서버 시작 시 JobQueue가 초기화되고 app.state에 저장되는지 확인한다."""
         from api.server import create_app

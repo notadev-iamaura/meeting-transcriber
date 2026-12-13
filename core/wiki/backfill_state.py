@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -198,11 +200,13 @@ class WikiBackfillStateStore:
                 ids.append(meeting_id)
         return ids
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        """백필 상태 변경을 커밋하거나 롤백하고 즉시 연결을 닫는다."""
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(self._db_path))
-        conn.row_factory = sqlite3.Row
-        return conn
+        with closing(sqlite3.connect(str(self._db_path))) as conn, conn:
+            conn.row_factory = sqlite3.Row
+            yield conn
 
     @staticmethod
     def _ensure_schema(conn: sqlite3.Connection) -> None:

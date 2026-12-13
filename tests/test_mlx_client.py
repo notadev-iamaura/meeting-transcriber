@@ -358,6 +358,8 @@ class TestMLXBackendCleanup:
         with patch.dict(sys.modules, {"mlx": mock_mx, "mlx.core": mock_mx}):
             backend.cleanup()
 
+        mock_mx.clear_cache.assert_called_once()
+        mock_mx.metal.clear_cache.assert_not_called()
         assert backend._model is None
 
     def test_cleanup_mlx_미설치시_무시(self) -> None:

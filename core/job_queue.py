@@ -24,8 +24,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
+from functools import wraps
 from pathlib import Path
-from typing import Any
+from typing import Any, Concatenate, ParamSpec, TypeVar
 
 from core.nightly_window import NIGHTLY_ACTIONS
 from core.quarantine import (
@@ -1357,6 +1358,41 @@ class MaxRetriesExceededError(JobQueueError):
 # === 메인 클래스 ===
 
 
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def _db_operation(
+    method: Callable[Concatenate[JobQueue, _P], _R],
+) -> Callable[Concatenate[JobQueue, _P], _R]:
+    """동기 작업의 마지막 조회·커밋까지 연결을 보호한다. 중첩 호출은 한 작업이다."""
+
+    @wraps(method)
+    def run(self: JobQueue, /, *args: _P.args, **kwargs: _P.kwargs) -> _R:
+        """대기 중인 코루틴이 취소돼도 워커가 직접 작업 종료를 알린다."""
+        if getattr(self._local, "active", False):
+            return method(self, *args, **kwargs)
+        with self._lifecycle:
+            if self._closing:
+                raise JobQueueError("작업 큐가 종료 중입니다.")
+            if not self._initialized:
+                raise JobQueueError(
+                    "DB 연결이 초기화되지 않았습니다. initialize()를 먼저 호출하세요."
+                )
+            self._active_operations += 1
+            self._local.active = True
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            with self._lifecycle:
+                self._local.active = False
+                self._active_operations -= 1
+                if not self._active_operations:
+                    self._lifecycle.notify_all()
+
+    return run
+
+
 class JobQueue:
     """SQLite 기반 작업 큐 매니저.
 
@@ -1423,7 +1459,9 @@ class JobQueue:
         self._local = threading.local()
         # 모든 스레드 conn 을 추적해 close() 시 정리할 수 있게 한다.
         self._all_conns: list[sqlite3.Connection] = []
-        self._all_conns_lock = threading.Lock()
+        self._lifecycle = threading.Condition()
+        self._active_operations = 0
+        self._closing = False
         self._initialized = False
         # 쓰기 직렬화 락 — 동시 쓰기로 인한 "database is locked" 방지
         self._write_lock = threading.Lock()
@@ -1446,14 +1484,14 @@ class JobQueue:
             str(self._db_path),
             check_same_thread=False,
         )
-        conn.row_factory = sqlite3.Row
-        # WAL 모드 설정 (읽기/쓰기 동시성 향상). 한 번 설정되면 DB 전체에 적용되지만
-        # connection 별로도 안전하게 호출할 수 있다.
-        conn.execute("PRAGMA journal_mode=WAL")
-        # 동시 쓰기 충돌 시 5초간 재시도 (STAB-011)
-        conn.execute("PRAGMA busy_timeout=5000")
-        # 외래 키 제약 활성화
-        conn.execute("PRAGMA foreign_keys=ON")
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute("PRAGMA foreign_keys=ON")
+        except sqlite3.Error:
+            conn.close()
+            raise
         return conn
 
     def initialize(self) -> None:
@@ -1467,44 +1505,56 @@ class JobQueue:
         Raises:
             JobQueueError: DB 초기화 실패 시
         """
-        try:
-            # 부모 디렉토리 생성
+        from core.batch_history import initialize_history
+
+        with self._lifecycle:
+            self._lifecycle.wait_for(lambda: not self._closing)
+            if self._initialized:
+                return
             self._db_path.parent.mkdir(parents=True, exist_ok=True)
-
-            conn = self._create_connection()
-            self._local.conn = conn
-            with self._all_conns_lock:
+            conn = None
+            try:
+                conn = self._create_connection()
+                with conn:
+                    conn.execute(self._CREATE_TABLE_SQL)
+                    conn.execute(self._CREATE_INDEX_SQL)
+                    self._ensure_schema_migrations(conn=conn)
+                    initialize_history(conn)
+            except sqlite3.Error as e:
+                raise JobQueueError(f"DB 초기화 실패: {e}") from e
+            else:
+                self._local.conn = conn
                 self._all_conns.append(conn)
-
-            # 테이블 + 인덱스 생성 + 마이그레이션 (쓰기 직렬화, 메인 conn 에서 1회)
-            with self._write_lock:
-                conn.execute(self._CREATE_TABLE_SQL)
-                conn.execute(self._CREATE_INDEX_SQL)
-                self._ensure_schema_migrations(conn=conn)
-                from core.batch_history import initialize_history
-
-                initialize_history(conn)
-                conn.commit()
-
-            self._initialized = True
-            logger.info(f"JobQueue DB 초기화 완료: {self._db_path}")
-
-        except sqlite3.Error as e:
-            raise JobQueueError(f"DB 초기화 실패: {e}") from e
+                self._initialized = True
+            finally:
+                if conn is not None and not self._initialized:
+                    conn.close()
+        logger.info(f"JobQueue DB 초기화 완료: {self._db_path}")
 
     def close(self) -> None:
-        """모든 스레드의 데이터베이스 connection 을 종료한다."""
-        with self._all_conns_lock:
-            for conn in self._all_conns:
-                try:
-                    conn.close()
-                except sqlite3.Error as e:
-                    logger.warning(f"connection 종료 실패 (무시): {e}")
-            self._all_conns.clear()
-        # _local 의 conn 참조도 제거 (재초기화 대비)
-        if hasattr(self._local, "conn"):
-            del self._local.conn
-        self._initialized = False
+        """신규 작업을 막고 실행 중인 동기 작업이 모두 끝난 뒤 연결을 닫는다."""
+        with self._lifecycle:
+            if getattr(self._local, "active", False):
+                raise JobQueueError("작업 중인 스레드에서 큐를 종료할 수 없습니다.")
+            if self._closing:
+                self._lifecycle.wait_for(lambda: not self._closing)
+                return
+            self._closing = True
+            self._lifecycle.notify_all()
+            try:
+                self._lifecycle.wait_for(lambda: self._active_operations == 0)
+                for conn in self._all_conns:
+                    try:
+                        conn.close()
+                    except sqlite3.Error as e:
+                        logger.warning(f"connection 종료 실패: {e}")
+                self._all_conns.clear()
+                # 워커 풀의 다른 스레드에 남은 참조까지 한 번에 무효화한다.
+                self._local = threading.local()
+                self._initialized = False
+            finally:
+                self._closing = False
+                self._lifecycle.notify_all()
         logger.info("JobQueue DB 모든 connection 종료")
 
     def _ensure_connection(self) -> sqlite3.Connection:
@@ -1526,7 +1576,7 @@ class JobQueue:
         if conn is None:
             conn = self._create_connection()
             self._local.conn = conn
-            with self._all_conns_lock:
+            with self._lifecycle:
                 self._all_conns.append(conn)
             logger.debug(
                 f"스레드별 conn 생성: thread={threading.current_thread().name}, "
@@ -1539,24 +1589,17 @@ class JobQueue:
         """현재 시각을 ISO 형식 문자열로 반환한다."""
         return datetime.now().isoformat()
 
-    def _ensure_schema_migrations(self, conn: sqlite3.Connection | None = None) -> None:
+    def _ensure_schema_migrations(self, conn: sqlite3.Connection) -> None:
         """기존 DB 스키마를 최신 형태로 마이그레이션한다.
 
         SQLite는 DROP COLUMN 지원이 제한적이므로, 새 컬럼 추가는 ALTER TABLE ADD COLUMN
         방식으로만 수행한다. PRAGMA table_info 로 현재 컬럼을 확인하고 누락분만 추가한다.
-
-        Args:
-            conn: 사용할 connection. None 이면 _ensure_connection() 으로 가져온다.
-                  initialize() 도중 호출 시에는 _initialized 가 False 이므로
-                  명시적으로 conn 을 전달해야 한다.
 
         마이그레이션 목록:
             - v1: title TEXT NOT NULL DEFAULT '' (사용자 정의 회의 제목)
             - v2: requested_action TEXT NOT NULL DEFAULT '' (전사만/full 큐 실행 의도)
             - v3: stt_provider/stt_model (queue-time 전사 선택 snapshot)
         """
-        if conn is None:
-            conn = self._ensure_connection()
         cursor = conn.execute("PRAGMA table_info(jobs)")
         existing_columns = {row["name"] for row in cursor.fetchall()}
 
@@ -1633,6 +1676,7 @@ class JobQueue:
             else False,
         )
 
+    @_db_operation
     def add_job(
         self,
         meeting_id: str,
@@ -1662,7 +1706,7 @@ class JobQueue:
 
         try:
             # 쓰기 직렬화 (STAB-017)
-            with self._write_lock:
+            with self._write_lock, conn:
                 cursor = conn.execute(
                     """
                     INSERT INTO jobs
@@ -1683,7 +1727,6 @@ class JobQueue:
                         title,
                     ),
                 )
-                conn.commit()
                 job_id = cursor.lastrowid
                 if job_id is None:
                     raise JobQueueError("작업 등록 실패: SQLite lastrowid가 비어 있습니다")
@@ -1696,6 +1739,7 @@ class JobQueue:
         except sqlite3.IntegrityError as e:
             raise JobQueueError(f"작업 등록 실패 (중복 meeting_id?): {meeting_id} — {e}") from e
 
+    @_db_operation
     def get_job(self, job_id: int) -> Job:
         """작업 ID로 작업을 조회한다.
 
@@ -1716,6 +1760,7 @@ class JobQueue:
 
         return self._row_to_job(row)
 
+    @_db_operation
     def get_job_by_meeting_id(self, meeting_id: str) -> Job | None:
         """meeting_id로 작업을 조회한다.
 
@@ -1733,6 +1778,7 @@ class JobQueue:
 
         return self._row_to_job(row)
 
+    @_db_operation
     def get_jobs_by_status(self, status: JobStatus) -> list[Job]:
         """특정 상태의 작업 목록을 조회한다.
 
@@ -1750,6 +1796,7 @@ class JobQueue:
 
         return [self._row_to_job(row) for row in rows]
 
+    @_db_operation
     def get_pending_jobs(self) -> list[Job]:
         """대기 중(queued) 작업 목록을 조회한다.
 
@@ -1768,6 +1815,7 @@ class JobQueue:
 
         return [self._row_to_job(row) for row in rows]
 
+    @_db_operation
     def get_all_jobs(self) -> list[Job]:
         """모든 작업을 조회한다.
 
@@ -1781,6 +1829,7 @@ class JobQueue:
 
         return [self._row_to_job(row) for row in rows]
 
+    @_db_operation
     def claim_audio_retention(self, job: Job, expired_at: str, plan: str) -> bool:
         """음성 작업과 경합 없이 대상 파일 지문을 먼저 확정한다. 기존 작업 상태는 보존한다."""
         if job.status not in {JobStatus.RECORDED, JobStatus.FAILED, JobStatus.COMPLETED}:
@@ -1806,6 +1855,7 @@ class JobQueue:
             )
             return changed.rowcount == 1
 
+    @_db_operation
     def finish_audio_retention(
         self, job: Job, remove_audio: Callable[[str, list[tuple[str, str]]], str]
     ) -> bool:
@@ -1836,6 +1886,7 @@ class JobQueue:
             conn.execute("UPDATE jobs SET audio_retention_plan=? WHERE id=?", (remaining, job.id))
             return not remaining
 
+    @_db_operation
     def update_title(self, meeting_id: str, title: str) -> Job:
         """회의의 사용자 정의 제목을 업데이트한다.
 
@@ -1885,6 +1936,7 @@ class JobQueue:
         logger.info("제목 업데이트: meeting_id=%s, title=%r", meeting_id, cleaned)
         return updated_job
 
+    @_db_operation
     def apply_generated_title(
         self,
         snapshot: Job,
@@ -1946,6 +1998,7 @@ class JobQueue:
             )
         return True
 
+    @_db_operation
     def cancel_title_request(self, request_id: str) -> int:
         """완료되지 않은 제목 항목의 취소 의도를 원자적으로 기록한다."""
         conn = self._ensure_connection()
@@ -1981,6 +2034,7 @@ class JobQueue:
                 cancelled += 1
         return cancelled
 
+    @_db_operation
     def update_status(
         self,
         job_id: int,
@@ -2093,6 +2147,7 @@ class JobQueue:
 
         return self.get_job(job_id)
 
+    @_db_operation
     def claim_queued_job_for_processing(self, job_id: int) -> Job:
         """queued 작업을 단일 SQL CAS로 transcribing 상태에 선점한다.
 
@@ -2134,6 +2189,7 @@ class JobQueue:
         logger.info("작업 처리 선점: id=%s, queued → transcribing", job_id)
         return self.get_job(job_id)
 
+    @_db_operation
     def cancel_queued_job(self, job_id: int, error_message: str) -> Job:
         """아직 선점되지 않은 queued 작업만 recorded로 원자적으로 취소한다."""
         conn = self._ensure_connection()
@@ -2174,6 +2230,7 @@ class JobQueue:
         logger.info("대기 작업 취소: id=%s, queued → recorded", job_id)
         return self.get_job(job_id)
 
+    @_db_operation
     def claim_active_job_for_cancellation(self, job_id: int, token: str) -> Job:
         """실행 중 작업을 durable cancellation claim으로 원자 예약한다."""
         _validate_claim_token(token, "취소 claim token")
@@ -2226,6 +2283,7 @@ class JobQueue:
         logger.info("실행 작업 취소 claim 예약: id=%s", job_id)
         return self.get_job(job_id)
 
+    @_db_operation
     def finalize_cancellation_claim(self, job_id: int) -> Job:
         """durable cancellation claim을 recorded 상태로 원자 확정한다."""
         conn = self._ensure_connection()
@@ -2263,6 +2321,7 @@ class JobQueue:
         logger.info("실행 작업 취소 claim 확정: id=%s", job_id)
         return self.get_job(job_id)
 
+    @_db_operation
     def queue_job(
         self,
         job_id: int,
@@ -2359,6 +2418,7 @@ class JobQueue:
         )
         return self.get_job(job_id)
 
+    @_db_operation
     def queue_mic_retry(self, job_id: int, *, stt_model: str) -> Job:
         """완료된 원문을 보존한 마이크 재시도만 원자적으로 접수한다."""
         from core.mic_transcription import MIC_RETRY_ACTION
@@ -2396,6 +2456,7 @@ class JobQueue:
             conn.commit()
         return self.get_job(job_id)
 
+    @_db_operation
     def queue_failed_job(
         self,
         job_id: int,
@@ -2464,6 +2525,7 @@ class JobQueue:
         logger.info("실패 작업 원자적 큐잉: id=%s, failed → queued", job_id)
         return self.get_job(job_id)
 
+    @_db_operation
     def queue_jobs_atomically(
         self,
         job_ids: list[int],
@@ -2552,12 +2614,14 @@ class JobQueue:
         )
         return [self.get_job(job_id) for job_id in unique_ids]
 
+    @_db_operation
     def get_batch_receipts(self, request_id: str | None = None) -> list[dict[str, Any]]:
         """재시작 후에도 접수·실행 기록을 반환한다."""
         from core.batch_history import read_receipts
 
         return read_receipts(self._ensure_connection(), request_id)
 
+    @_db_operation
     def save_batch_receipt(self, receipt: dict[str, Any]) -> None:
         """큐 변경이 없는 접수 거절·후처리 예약 내역만 기록한다."""
         from core.batch_history import insert_receipt
@@ -2566,12 +2630,13 @@ class JobQueue:
         with self._write_lock, conn:
             insert_receipt(conn, receipt, self._now_iso())
 
+    @_db_operation
     def record_batch_event(
         self, meeting_id: str, event: dict[str, Any], request_id: str | None = None
     ) -> None:
         """현재 접수된 작업의 단계·완료·실패를 해당 요청에만 누적한다."""
         conn = self._ensure_connection()
-        with self._write_lock:
+        with self._write_lock, conn:
             request_ids = (
                 [request_id]
                 if request_id
@@ -2620,8 +2685,8 @@ class JobQueue:
                 )
                 # 일반 worker 이벤트는 가장 최근의 활성 접수에만 귀속한다.
                 break
-            conn.commit()
 
+    @_db_operation
     def hold_job_for_audio_admission(self, job_id: int, token: str) -> Job:
         """queued/failed 작업을 원래 실행 의도와 함께 recorded에 보류한다.
 
@@ -2674,6 +2739,7 @@ class JobQueue:
             conn.commit()
         return self.get_job(job_id)
 
+    @_db_operation
     def finalize_audio_admission_hold(self, job_id: int, token: str) -> Job:
         """ACCEPT된 hold를 token CAS로 원래 실행 계약에 맞게 finalize한다.
 
@@ -2725,6 +2791,7 @@ class JobQueue:
             conn.commit()
         return self.get_job(job_id)
 
+    @_db_operation
     def claim_for_audio_rejection(
         self,
         job_id: int,
@@ -2807,6 +2874,7 @@ class JobQueue:
             conn.commit()
         return self.get_job(job_id)
 
+    @_db_operation
     def finalize_audio_rejection(self, job_id: int, token: str) -> None:
         """정확한 미디어 거부 token+payload가 유지될 때만 job row를 삭제한다."""
         _validate_claim_token(token, "미디어 거부 claim token")
@@ -2841,6 +2909,7 @@ class JobQueue:
                 raise JobQueueError("미디어 거부 finalize CAS가 경합으로 실패했습니다")
             conn.commit()
 
+    @_db_operation
     def retry_job(
         self,
         job_id: int,
@@ -2932,6 +3001,7 @@ class JobQueue:
 
         return self.get_job(job_id)
 
+    @_db_operation
     def force_set_status(
         self,
         job_id: int,
@@ -3014,6 +3084,7 @@ class JobQueue:
         )
         return self.get_job(job_id)
 
+    @_db_operation
     def claim_for_deletion(self, job_id: int, token: str) -> Job:
         """terminal 작업을 recording delete claim으로 원자적으로 예약한다."""
         _validate_claim_token(token, "회의 삭제 claim token")
@@ -3065,6 +3136,7 @@ class JobQueue:
         logger.info("회의 삭제 claim 예약: id=%s, token=%s", job_id, token)
         return self.get_job(job_id)
 
+    @_db_operation
     def restore_delete_claim(self, job_id: int, token: str) -> Job:
         """실패·재기동 시 delete claim의 원래 상태와 메시지를 복원한다."""
         _validate_claim_token(token, "회의 삭제 claim token")
@@ -3109,6 +3181,7 @@ class JobQueue:
         logger.warning("회의 삭제 claim 복구: id=%s → %s", job_id, claim.original_status)
         return self.get_job(job_id)
 
+    @_db_operation
     def prepare_delete_quarantine(
         self,
         job_id: int,
@@ -3175,6 +3248,7 @@ class JobQueue:
             conn.commit()
         return self.get_job(job_id)
 
+    @_db_operation
     def update_delete_claim_phase(self, job_id: int, token: str, phase: str) -> Job:
         """삭제 claim을 quarantined/purging/committing 순서로 token CAS 갱신한다."""
         if phase not in {"quarantined", "purging", "committing"}:
@@ -3235,6 +3309,7 @@ class JobQueue:
             conn.commit()
         return self.get_job(job_id)
 
+    @_db_operation
     def delete_claimed_job(self, job_id: int, token: str) -> None:
         """token이 일치하는 delete claim 작업만 DB에서 삭제한다."""
         _validate_claim_token(token, "회의 삭제 claim token")
@@ -3265,6 +3340,7 @@ class JobQueue:
             conn.commit()
         logger.info("회의 삭제 claim commit: id=%s, token=%s", job_id, token)
 
+    @_db_operation
     def claim_for_stt_ab_test(self, job_id: int, token: str) -> Job:
         """completed 회의를 STT A/B 실행 동안 recording lease로 선점한다."""
         _validate_claim_token(token, "STT A/B source lease token")
@@ -3311,6 +3387,7 @@ class JobQueue:
         logger.info("STT A/B source lease 예약: id=%s, token=%s", job_id, token)
         return self.get_job(job_id)
 
+    @_db_operation
     def restore_stt_ab_test_claim(self, job_id: int, token: str) -> Job:
         """STT A/B 종료 또는 재기동 시 source lease를 원래 상태로 복원한다."""
         _validate_claim_token(token, "STT A/B source lease token")
@@ -3355,6 +3432,7 @@ class JobQueue:
         logger.info("STT A/B source lease 복구: id=%s", job_id)
         return self.get_job(job_id)
 
+    @_db_operation
     def reset_for_retranscribe(self, job_id: int, token: str) -> Job:
         """재전사 claim을 token CAS로 queued 상태에 commit한다.
 
@@ -3406,6 +3484,7 @@ class JobQueue:
         logger.info("재전사 claim commit: id=%s, token=%s → queued", job_id, token)
         return self.get_job(job_id)
 
+    @_db_operation
     def claim_for_retranscribe(
         self,
         job_id: int,
@@ -3472,6 +3551,7 @@ class JobQueue:
         logger.info("재전사 작업 예약: id=%s, token=%s", job_id, token)
         return self.get_job(job_id)
 
+    @_db_operation
     def update_retranscribe_claim_phase(
         self,
         job_id: int,
@@ -3532,6 +3612,7 @@ class JobQueue:
             conn.commit()
         return self.get_job(job_id)
 
+    @_db_operation
     def restore_retranscribe_claim(self, job_id: int, token: str) -> Job:
         """재전사 claim payload의 원래 status/action을 token CAS로 복구한다."""
         conn = self._ensure_connection()
@@ -3575,6 +3656,7 @@ class JobQueue:
         logger.warning("재전사 작업 예약 복구: id=%s → %s", job_id, claim.original_status)
         return self.get_job(job_id)
 
+    @_db_operation
     def retry_all_failed(self) -> list[int]:
         """재시도 가능한 모든 실패 작업을 재시도한다.
 
@@ -3622,6 +3704,7 @@ class JobQueue:
 
         return retried_ids
 
+    @_db_operation
     def count_by_status(self) -> dict[str, int]:
         """상태별 작업 수를 집계한다.
 
@@ -3637,6 +3720,7 @@ class JobQueue:
 
         return result
 
+    @_db_operation
     def delete_job(self, job_id: int) -> None:
         """작업을 삭제한다.
 
@@ -3658,6 +3742,7 @@ class JobQueue:
 
         logger.info(f"작업 삭제: id={job_id}")
 
+    @_db_operation
     def cleanup_completed(self, before_days: int = 30) -> int:
         """오래된 완료 작업을 정리한다.
 

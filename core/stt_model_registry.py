@@ -1,11 +1,11 @@
 """STT 모델 레지스트리 모듈
 
-목적: 사용자가 선택 가능한 한국어 Whisper STT 모델 3종의 정적 메타데이터를
+목적: 사용자가 선택 가능한 로컬 STT 모델의 정적 메타데이터를
 정의하고, ID 기반 조회 및 기본 모델 헬퍼를 제공한다.
 
 주요 기능:
     - STTModelSpec: 모델 하나의 불변(frozen) 스펙 데이터클래스
-    - STT_MODELS: 지원 모델 리스트 (komixv2 / seastar / ghost613)
+    - STT_MODELS: 지원 모델 리스트 (Cohere 및 Whisper 계열)
     - get_by_id(model_id): 모델 ID로 Spec 조회
     - get_default(): 기본 모델 Spec 반환
 
@@ -14,19 +14,40 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+COHERE_MODEL = "mlx-community/cohere-transcribe-2.0-bf16"
+COHERE_REVISION = "238024eb52ebbcdda2d2aa90dc5c6bc8f178106b"
+
+
+def local_stt_engine(model_name: str) -> str:
+    """등록 모델과 수동 설치 경로에서 실제 로컬 전사 엔진을 식별한다."""
+    if model_name == COHERE_MODEL:
+        return "cohere"
+    if isinstance(model_name, str) and model_name:
+        try:
+            config = Path(model_name).expanduser() / "config.json"
+            if not config.is_file():
+                return "whisper"
+            metadata = json.loads(config.read_text())
+            if isinstance(metadata, dict) and metadata.get("model_type") == "cohere_asr_v2":
+                return "cohere"
+        except (OSError, RuntimeError, ValueError):
+            pass
+    return "whisper"
 
 
 @dataclass(frozen=True)
 class STTModelSpec:
     """STT 모델 하나의 정적 메타데이터.
 
-    모든 지원 모델은 HuggingFace 에 사전 양자화된 4bit 형태로 배포되므로
-    로컬 양자화 단계가 없다. `hf_source` 와 `model_path` 는 동일한 HF repo ID 를
-    가리키며, `mlx-whisper` 가 두 값 모두 로드할 수 있다.
+    모든 지원 모델은 MLX용 가중치를 배포한다. required_files와 revision을
+    자동 다운로드, 수동 가져오기 및 로컬 캐시 판정에 공통으로 사용한다.
 
     런타임 상태(다운로드 여부 등)는 포함하지 않는다 — core/stt_model_status 참조.
     frozen=True로 불변성을 보장해 전역 레지스트리의 안전한 공유가 가능하다.
@@ -35,17 +56,19 @@ class STTModelSpec:
     id: str  # 내부 식별자 (URL safe)
     label: str  # UI 표시명
     description: str  # 한 줄 설명
-    hf_source: str  # HuggingFace repo ID (사전 양자화된 mlx-whisper 호환 repo)
-    model_path: str  # mlx-whisper 에 전달할 경로 (= hf_source 와 동일)
-    base_model: str  # "medium" | "large-v3-turbo"
+    hf_source: str  # MLX용 Hugging Face 저장소
+    model_path: str  # 로컬 전사 엔진에 전달할 모델 식별자
+    base_model: str
     expected_size_mb: int  # 예상 디스크 크기 (MB)
-    cer_percent: float  # Zeroth Korean test 측정 CER (%)
-    wer_percent: float  # Zeroth Korean test 측정 WER (%)
+    cer_percent: float  # 모델별 평가 표본에서 측정한 CER (%)
+    wer_percent: float  # 같은 표본에서 측정한 WER (%)
     memory_gb: float  # 추론 피크 RSS (GB)
     rtf: float  # Real-time factor
     license: str  # 라이선스 식별 문자열
     is_default: bool  # 기본값 플래그 (정확히 한 모델만 True)
     is_recommended: bool  # 추천 플래그 (정확히 한 모델만 True)
+    required_files: tuple[str, ...] = ("config.json", "weights.safetensors")
+    revision: str | None = None
 
 
 # 지원 STT 모델 레지스트리.
@@ -54,8 +77,31 @@ class STTModelSpec:
 # komixv2/seastar 대비 CER 평균 12%p 우수 → 기본값 변경.
 STT_MODELS: list[STTModelSpec] = [
     STTModelSpec(
+        id="cohere-transcribe-2-bf16",
+        label="Cohere Transcribe 2 BF16",
+        description="로컬 원문 전사와 단어별 시각. 한국어 FLEURS 382개 녹음에서 CER 3.98%.",
+        hf_source=COHERE_MODEL,
+        model_path=COHERE_MODEL,
+        base_model="Cohere Transcribe 2",
+        expected_size_mb=4340,
+        cer_percent=3.98,
+        wer_percent=8.84,
+        memory_gb=5.24,
+        rtf=0.060,
+        license="Apache-2.0",
+        is_default=True,
+        is_recommended=True,
+        required_files=(
+            "config.json",
+            "model.safetensors",
+            "tokenizer.json",
+            "processor_config.json",
+        ),
+        revision=COHERE_REVISION,
+    ),
+    STTModelSpec(
         id="large-v3-turbo",
-        label="Whisper large-v3-turbo (기본·권장)",
+        label="Whisper large-v3-turbo",
         description=(
             "OpenAI large-v3-turbo MLX 변환, fp16. multilingual 학습량 최대. "
             "실측 회의 평균 CER 49.8% (komixv2 대비 -16%p)."
@@ -70,8 +116,8 @@ STT_MODELS: list[STTModelSpec] = [
         memory_gb=2.24,  # MLX peak 측정값
         rtf=0.087,  # 회의 평균
         license="MIT (OpenAI)",
-        is_default=True,
-        is_recommended=True,
+        is_default=False,
+        is_recommended=False,
     ),
     STTModelSpec(
         id="komixv2",
@@ -158,7 +204,7 @@ def get_default() -> STTModelSpec:
 
 
 def get_hf_download_urls(spec: STTModelSpec) -> list[dict[str, str]]:
-    """HF 사전 양자화 모델의 직접 다운로드 URL 목록을 반환한다.
+    """모델의 필수 파일을 받을 수 있는 HF 직접 다운로드 URL 목록을 반환한다.
 
     네트워크·인증·방화벽 이슈로 `huggingface_hub.snapshot_download` 가 실패할 때
     사용자가 브라우저로 수동 다운로드할 수 있도록 원시 파일 URL을 노출한다.
@@ -170,19 +216,11 @@ def get_hf_download_urls(spec: STTModelSpec) -> list[dict[str, str]]:
         spec: STTModelSpec 메타데이터.
 
     Returns:
-        [{"name": 파일명, "url": 다운로드 URL}, ...] 리스트. 항상 2개 항목.
-
-    Note:
-        반환되는 파일은 MLX whisper 가 로드하는 데 필요한 최소 파일:
-        - config.json: 모델 구성 (~1KB)
-        - weights.safetensors: 4bit 양자화된 가중치 (수백 MB)
+        파일명과 URL 목록. Whisper는 두 파일, Cohere는 네 파일이다.
     """
     repo_id = spec.hf_source
-    base_url = f"https://huggingface.co/{repo_id}/resolve/main"
-    return [
-        {"name": "config.json", "url": f"{base_url}/config.json"},
-        {"name": "weights.safetensors", "url": f"{base_url}/weights.safetensors"},
-    ]
+    base_url = f"https://huggingface.co/{repo_id}/resolve/{spec.revision or 'main'}"
+    return [{"name": name, "url": f"{base_url}/{name}"} for name in spec.required_files]
 
 
 def get_manual_import_dir(spec: STTModelSpec, base_dir: str | None = None) -> str:
@@ -198,7 +236,5 @@ def get_manual_import_dir(spec: STTModelSpec, base_dir: str | None = None) -> st
     Returns:
         절대 경로 문자열. 디렉토리 자동 생성은 하지 않는다.
     """
-    from pathlib import Path
-
     root = Path(base_dir).expanduser() if base_dir else Path("~/.meeting-transcriber").expanduser()
     return str(root / "stt_models" / f"{spec.id}-manual")

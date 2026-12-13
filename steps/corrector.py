@@ -154,6 +154,7 @@ class CorrectedResult:
     total_corrected: int = 0
     total_failed: int = 0
     correction_failures: list[CorrectionFailure] = field(default_factory=list)
+    echo_folds: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def failed_indices(self) -> list[int]:
@@ -179,7 +180,7 @@ class CorrectedResult:
     @property
     def speakers(self) -> list[str]:
         """감지된 화자 라벨 목록 (중복 제거, 정렬)."""
-        return sorted(set(u.speaker for u in self.utterances))
+        return sorted({u.speaker for u in self.utterances if u.speaker != "화자 확인 필요"})
 
     @property
     def correction_rate(self) -> float:
@@ -202,6 +203,7 @@ class CorrectedResult:
             "total_failed": self.total_failed,
             "correction_failures": [asdict(item) for item in self.correction_failures],
             "failure_tracking_complete": self.failure_tracking_complete,
+            **({"echo_folds": self.echo_folds} if self.echo_folds else {}),
         }
 
     def save_checkpoint(self, output_path: Path) -> None:
@@ -239,6 +241,7 @@ class CorrectedResult:
             audio_path=data.get("audio_path", ""),
             total_corrected=data.get("total_corrected", 0),
             total_failed=data.get("total_failed", 0),
+            echo_folds=data.get("echo_folds", []),
             correction_failures=[
                 CorrectionFailure(**item) for item in data.get("correction_failures", [])
             ],
@@ -987,6 +990,7 @@ class Corrector:
             audio_path=corrected.audio_path,
             total_corrected=sum(item.was_corrected for item in utterances),
             total_failed=len(unresolved),
+            echo_folds=corrected.echo_folds,
             correction_failures=[unresolved[index] for index in sorted(unresolved)],
         )
 
@@ -1127,6 +1131,7 @@ class Corrector:
             total_corrected=total_corrected,
             total_failed=total_failed,
             correction_failures=all_failures,
+            echo_folds=merged.echo_folds,
         )
 
         logger.info(

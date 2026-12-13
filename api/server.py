@@ -24,7 +24,7 @@ import logging
 import threading
 import time
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal, TypeAlias, cast
 
@@ -37,6 +37,7 @@ from config import AppConfig, get_config, resolve_config_path
 from core import __version__
 from core.job_queue import AsyncJobQueue, JobQueue
 from core.meeting_mutation import MeetingMutationCoordinator
+from core.nightly_window import finish_started_write
 
 logger = logging.getLogger(__name__)
 
@@ -88,7 +89,6 @@ async def _backfill_agenda_records(
 ) -> None:
     """업그레이드 전 완료된 회의의 안건 기록을 백그라운드에서 순차적으로 복구한다."""
     from core.agenda_records import refresh_agenda_records
-    from core.nightly_window import finish_started_write
 
     for job in await queue.get_all_jobs():
         if job.status != "completed":
@@ -127,7 +127,33 @@ async def _lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     Yields:
         None (startup 완료 후 앱 실행, 종료 시 cleanup)
     """
-    # --- Startup ---
+    config: AppConfig = app.state.config
+    queue = JobQueue(
+        config.paths.resolved_pipeline_db, max_retries=config.pipeline.retry_max_count
+    )
+    async_queue = AsyncJobQueue(queue)
+    # 등록과 반대 순서로 정리한다. 시작·실행·종료 중 예외가 나도 나머지 정리를
+    # 계속하며, 큐를 마지막에 닫은 뒤 호출자에게 예외를 전파한다.
+    async with AsyncExitStack() as cleanup:
+        cleanup.push_async_callback(async_queue.close)
+        await finish_started_write(async_queue.initialize())
+        cleanup.push_async_callback(_stop_component, app, "ws_manager", "close_all")
+        cleanup.push_async_callback(_stop_component, app, "recorder", "cleanup")
+        cleanup.push_async_callback(_stop_component, app, "zoom_detector", "stop")
+        cleanup.push_async_callback(_cancel_running_tasks, app)
+        cleanup.push_async_callback(_stop_component, app, "stt_downloader", "close")
+        cleanup.push_async_callback(_stop_component, app, "folder_watcher", "stop")
+        cleanup.push_async_callback(_stop_component, app, "job_processor", "stop")
+        cleanup.push_async_callback(_stop_component, app, "lifecycle_scheduler", "stop")
+        cleanup.push_async_callback(_stop_component, app, "auto_processing_scheduler", "stop")
+        cleanup.push_async_callback(_stop_startup_scan, app)
+        await _start_runtime(app, async_queue)
+        yield
+    logger.info("FastAPI 서버 리소스 정리 완료")
+
+
+async def _start_runtime(app: FastAPI, async_queue: AsyncJobQueue) -> None:
+    """작업 큐가 준비된 뒤 프로필에 맞게 서버 구성요소를 시작한다."""
     config: AppConfig = app.state.config
     runtime_profile = _normalize_runtime_profile(
         getattr(app.state, "runtime_profile", DEFAULT_RUNTIME_PROFILE)
@@ -135,12 +161,6 @@ async def _lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     lightweight_runtime = runtime_profile in _LIGHTWEIGHT_RUNTIME_PROFILES
     app.state.runtime_profile = runtime_profile
     logger.info(f"FastAPI 서버 시작 — 리소스 초기화 중... profile={runtime_profile}")
-
-    # 작업 큐 초기화
-    db_path = config.paths.resolved_pipeline_db
-    job_queue = JobQueue(db_path, max_retries=config.pipeline.retry_max_count)
-    async_queue = AsyncJobQueue(job_queue)
-    await async_queue.initialize()
 
     # app.state에 공유 리소스 저장 (라우터에서 접근 가능)
     app.state.job_queue = async_queue
@@ -410,13 +430,13 @@ async def _lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     logger.info(
         f"FastAPI 서버 HTTP readiness 초기화 완료 — "
-        f"DB: {db_path}, 포트: {config.server.port}, "
+        f"DB: {config.paths.resolved_pipeline_db}, 포트: {config.server.port}, "
         f"startup_scan={app.state.startup_scan_status}"
     )
 
-    yield  # 앱 실행
 
-    # --- Shutdown ---
+async def _stop_startup_scan(app: FastAPI) -> None:
+    """초기 감사가 추가 작업을 시작하지 못하게 먼저 중단한다."""
     logger.info("FastAPI 서버 종료 — 리소스 정리 중...")
 
     # startup scan/bootstrap이 watcher/DB를 더 이상 접근하지 않게
@@ -433,39 +453,19 @@ async def _lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             logger.warning(f"startup scan task 정리 중 오류: {e}")
         logger.info("startup scan task 정리 완료")
 
-    # AutoProcessingScheduler 정지
-    if (
-        hasattr(app.state, "auto_processing_scheduler")
-        and app.state.auto_processing_scheduler is not None
-    ):
-        await app.state.auto_processing_scheduler.stop()
-        logger.info("AutoProcessingScheduler 정지 완료")
 
-    # LifecycleScheduler 정지
-    if hasattr(app.state, "lifecycle_scheduler") and app.state.lifecycle_scheduler is not None:
-        await app.state.lifecycle_scheduler.stop()
-        logger.info("LifecycleScheduler 정지 완료")
+async def _stop_component(app: FastAPI, name: str, method: str) -> None:
+    """초기 감사가 끝난 시점에 실제로 생성된 구성요소만 정리한다."""
+    stop = getattr(getattr(app.state, name, None), method, None)
+    if callable(stop):
+        result = stop()
+        if inspect.isawaitable(result):
+            await result
+        logger.info(f"{name} 정리 완료")
 
-    # JobProcessor 정지
-    if hasattr(app.state, "job_processor") and app.state.job_processor is not None:
-        await app.state.job_processor.stop()
-        logger.info("JobProcessor 정지 완료")
 
-    # FolderWatcher 정지
-    if hasattr(app.state, "folder_watcher") and app.state.folder_watcher is not None:
-        await app.state.folder_watcher.stop()
-        logger.info("FolderWatcher 정지 완료")
-
-    # STTModelDownloader 정지
-    if hasattr(app.state, "stt_downloader") and app.state.stt_downloader is not None:
-        close_downloader = getattr(app.state.stt_downloader, "close", None)
-        if callable(close_downloader):
-            close_result = close_downloader()
-            if inspect.isawaitable(close_result):
-                await close_result
-        logger.info("STTModelDownloader 정지 완료")
-
-    # 실행 중인 파이프라인 태스크 정리
+async def _cancel_running_tasks(app: FastAPI) -> None:
+    """파이프라인 취소를 요청하고 진행 중인 쓰기를 마칠 시간을 준다."""
     active_tasks: set[asyncio.Task[Any]] = getattr(app.state, "running_tasks", set())
     if active_tasks:
         logger.info(f"실행 중인 파이프라인 태스크 {len(active_tasks)}개 취소 중...")
@@ -481,28 +481,6 @@ async def _lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         if pending:
             logger.warning(f"파이프라인 태스크 {len(pending)}개가 30초 내 종료되지 않음")
         logger.info("파이프라인 태스크 정리 완료")
-
-    # ZoomDetector 정지
-    if hasattr(app.state, "zoom_detector") and app.state.zoom_detector is not None:
-        await app.state.zoom_detector.stop()
-        logger.info("ZoomDetector 정지 완료")
-
-    # AudioRecorder 정리 (녹음 중이면 정지)
-    if hasattr(app.state, "recorder") and app.state.recorder is not None:
-        await app.state.recorder.cleanup()
-        logger.info("AudioRecorder 정리 완료")
-
-    # WebSocket 연결 종료
-    if hasattr(app.state, "ws_manager"):
-        await app.state.ws_manager.close_all()
-        logger.info("WebSocket 연결 모두 종료 완료")
-
-    # 작업 큐 종료
-    if hasattr(app.state, "job_queue"):
-        await app.state.job_queue.close()
-        logger.info("JobQueue DB 연결 종료 완료")
-
-    logger.info("FastAPI 서버 리소스 정리 완료")
 
 
 # === 앱 팩토리 ===

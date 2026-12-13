@@ -15,7 +15,7 @@ paths:
 # === STT 모델 설정 ===
 stt:
   provider: "local"                         # local(기본·Mac 내부) | openai(명시적 외부 전송)
-  model_name: "mlx-community/whisper-large-v3-turbo"  # 6 회의 벤치마크 기반 (docs/BENCHMARK.md §1). komixv2 대비 CER -16%p
+  model_name: "mlx-community/cohere-transcribe-2.0-bf16"  # Whisper는 설정에서 선택 가능
   openai_model: "gpt-4o-transcribe-diarize" # 화자/시간 세그먼트를 제공하는 회의용 OpenAI 모델
   openai_timeout_seconds: 600                # 외부 요청 1회 타임아웃 (초)
   openai_chunk_seconds: 3600                 # 기본 60분. 바이트 상한에 맞춰 자동 축소
@@ -24,7 +24,7 @@ stt:
   language: "ko"  # 전사 언어
   beam_size: 5                               # 빔 서치 크기
   batch_size: 12                             # mlx-whisper가 명시 지원하는 버전에서만 전달 (0.4.3은 미지원)
-  word_timestamps: true                       # true: 세밀한 segment boundary 유지, false: STT 비용 절감 A/B 실험
+  word_timestamps: true                       # true: 단어별 화자 배정, false: 구간 전체에 화자 한 명 배정
   initial_prompt: null                        # 전사 컨텍스트 힌트 (komixv2 모델에서 환각 유발 확인, 비활성 유지)
   condition_on_previous_text: false           # 이전 윈도우 텍스트 전파 비활성 (오류 전파 방지, 위원회 합의)
 
@@ -252,6 +252,8 @@ recording:
     native_capture: true                       # 확인된 Aggregate에는 macOS CoreAudio 입력 큐 사용
     echo_suppression: true                     # 검증된 스피커 누설만 마이크 전사용 사본에서 줄임
     echo_max_delay_ms: 1000                     # 마이크에 돌아온 재생음을 찾는 최대 지연(ms)
+    adaptive_echo_delay: true                  # 짧은 지연이 안정적일 때만 기존 상한 안에서 탐색 범위 축소
+    cross_check_words: true                    # 두 채널에 겹친 단어의 시각과 원음 대조
     speech_floor_dbfs: -67.0                    # 짧은 유효 구간을 찾는 최소 음량
     max_gain_db: 32.0
     silence_gap_seconds: 5.0

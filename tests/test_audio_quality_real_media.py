@@ -159,7 +159,7 @@ def webm_opus_matrix(tmp_path_factory: pytest.TempPathFactory) -> dict[tuple[int
 def supported_format_boundary_matrix(
     tmp_path_factory: pytest.TempPathFactory,
 ) -> dict[tuple[str, str], Path]:
-    """지원 포맷별 29.9/30.0/30.1초 경계 파일을 생성한다."""
+    """지원 포맷별 29.999/30.0/30.1초 경계 파일을 생성한다."""
     encoders = tuple(encoder for _, encoder, _ in FORMAT_MATRIX)
     ffmpeg, _ = _require_media_tools(*encoders)
     output_dir = tmp_path_factory.mktemp("audio-quality-format-boundary")
@@ -199,20 +199,32 @@ def test_지원_포맷별_30초_경계(
 ):
     """지원 포맷 모두 30초 미만만 거부하고 정확히 30초부터 통과시킨다."""
     del encoder, extra_args
+    path = supported_format_boundary_matrix[(suffix, duration)]
     result = validate_audio_quality(
-        supported_format_boundary_matrix[(suffix, duration)],
+        path,
         min_mean_db=-40.0,
         min_duration_s=30.0,
     )
 
-    # Vorbis granule은 16 kHz source 29.999초와 30.000초를 둘 다
-    # 480000 samples로 표현한다. 저장된 파일의 effective duration은
-    # 둘 다 30.000초이므로 원본 source 문자열만으로는 구분할 수 없다.
-    effective_expected = (
-        AudioQualityStatus.ACCEPT if suffix == "ogg" and duration == "29.999" else expected_status
-    )
-    assert result.status is effective_expected
-    if effective_expected is AudioQualityStatus.REJECT:
+    if suffix == "ogg" and duration == "29.999":
+        # Vorbis 인코더에 따라 마지막 16개 샘플이 채워지거나 원래 길이가 유지된다.
+        # 앱의 길이 판정과 독립적으로 컨테이너와 실제 PCM 양쪽을 확인한다.
+        import soundfile as sf
+
+        info = sf.info(path)
+        assert info.samplerate == 16_000
+        ffmpeg, _ = _require_media_tools()
+        pcm = subprocess.check_output(
+            [ffmpeg, "-v", "error", "-i", str(path), "-ac", "1", "-f", "s16le", "-"],
+            timeout=30,
+        )
+        frames = min(info.frames, len(pcm) // 2)
+        assert frames in (479_984, 480_000)
+        assert result.duration_seconds == pytest.approx(frames / info.samplerate)
+        if frames == 480_000:
+            expected_status = AudioQualityStatus.ACCEPT
+    assert result.status is expected_status
+    if expected_status is AudioQualityStatus.REJECT:
         _assert_media_failure(result)
     else:
         assert result.failure_kind is None

@@ -308,9 +308,11 @@ class ModelLoadManager:
 
         try:
             mx = self._mlx_core_importer()
-            clear_cache = getattr(getattr(mx, "metal", None), "clear_cache", None)
+            clear_cache = getattr(mx, "clear_cache", None)
             if not callable(clear_cache):
-                logger.debug("mlx.core.metal.clear_cache 없음 — Metal 캐시 정리 건너뜀")
+                clear_cache = getattr(getattr(mx, "metal", None), "clear_cache", None)
+            if not callable(clear_cache):
+                logger.debug("MLX 캐시 정리 함수 없음 — Metal 캐시 정리 건너뜀")
                 return
             clear_cache()
             logger.debug("Metal GPU 캐시 정리 완료")

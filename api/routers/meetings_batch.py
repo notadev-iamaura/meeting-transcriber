@@ -30,6 +30,7 @@ from core.audio_quality import (
     validate_audio_quality,
 )
 from core.job_queue import JobQueueError, lexical_root_no_symlinks
+from core.nightly_window import finish_started_write
 from steps.transcriber import (
     AudioAdmissionError,
     EmptyAudioError,
@@ -1127,6 +1128,12 @@ async def _execute_batch_action(
         )
 
     # === 7. 백그라운드 task ===
+    async def _record_event(meeting_id: str, event: dict[str, Any]) -> None:
+        """종료 요청이 와도 이미 제출한 기록이 저장된 뒤에 취소를 전달한다."""
+        await finish_started_write(
+            asyncio.to_thread(sync_queue.record_batch_event, meeting_id, event, body.request_id)
+        )
+
     async def _run_batch(
         items: list[tuple[str, str, Path | None]],
         action: str,
@@ -1152,29 +1159,17 @@ async def _execute_batch_action(
 
                         state = _read_pipeline_state_for_response(config, meeting_id)
                         state = dict(state or {}, current_step=step)
-                        await asyncio.to_thread(
-                            sync_queue.record_batch_event,
+                        await _record_event(
                             meeting_id,
                             dict(
                                 status="running", step=step, **meeting_progress("running", state)
                             ),
-                            body.request_id,
                         )
 
-                    await asyncio.to_thread(
-                        sync_queue.record_batch_event,
-                        mid,
-                        {"status": "running", "step": "correct"},
-                        body.request_id,
-                    )
+                    await _record_event(mid, {"status": "running", "step": "correct"})
                     logger.info(f"일괄 처리[{action}] 요약 시작: {mid}")
                     await pipeline.run_llm_steps(mid, on_step_start=record_step)
-                    await asyncio.to_thread(
-                        sync_queue.record_batch_event,
-                        mid,
-                        {"status": "completed"},
-                        body.request_id,
-                    )
+                    await _record_event(mid, {"status": "completed"})
                     logger.info(f"일괄 처리[{action}] 요약 완료: {mid}")
                 else:
                     logger.warning(f"일괄 처리: 알 수 없는 분류 '{classification}' 건너뜀 ({mid})")
@@ -1184,15 +1179,13 @@ async def _execute_batch_action(
                 from core.meeting_progress import meeting_progress
 
                 state = _read_pipeline_state_for_response(config, mid)
-                await asyncio.to_thread(
-                    sync_queue.record_batch_event,
+                await _record_event(
                     mid,
                     dict(
                         status="failed",
                         error_message=str(exc),
                         **meeting_progress("failed", state),
                     ),
-                    body.request_id,
                 )
 
     if background_items:

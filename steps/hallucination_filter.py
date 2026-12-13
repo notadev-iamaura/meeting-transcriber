@@ -60,6 +60,7 @@ def filter_hallucinations(
     config: Any,
     *,
     speech_intervals: tuple[tuple[float, float], ...] = (),
+    whole_segment_repetition_only: bool = False,
 ) -> tuple[list[Any], list[dict[str, Any]]]:
     """전사 세그먼트에서 환각을 필터링한다.
 
@@ -82,7 +83,7 @@ def filter_hallucinations(
     removed: list[dict[str, Any]] = []
 
     for seg in segments:
-        removal_reason = _check_segment(seg, filter_config)
+        removal_reason = _check_segment(seg, filter_config, whole_segment_repetition_only)
         if removal_reason:
             removed.append(
                 {
@@ -208,7 +209,9 @@ def _remove_cross_segment_repetitions(
     return result, removed
 
 
-def _check_segment(seg: Any, filter_config: Any) -> str | None:
+def _check_segment(
+    seg: Any, filter_config: Any, whole_segment_repetition_only: bool = False
+) -> str | None:
     """단일 세그먼트의 환각 여부를 검사한다.
 
     Args:
@@ -238,7 +241,14 @@ def _check_segment(seg: Any, filter_config: Any) -> str | None:
 
     # 4. 반복 패턴 검사
     text = getattr(seg, "text", "")
-    if detect_repetition(text, filter_config.repetition_threshold):
+    if whole_segment_repetition_only:
+        # Cohere 원문 모드의 긴 구간 안에는 실제 반복 응답과 별도 발언이 공존한다.
+        compact = "".join(re.findall(r"\w+", text))
+        threshold = filter_config.repetition_threshold
+        repeated = bool(re.fullmatch(rf"(.{{1,20}}?)\1{{{threshold - 1},}}", compact))
+    else:
+        repeated = detect_repetition(text, filter_config.repetition_threshold)
+    if repeated:
         return f"repetition_detected(threshold={filter_config.repetition_threshold})"
 
     return None

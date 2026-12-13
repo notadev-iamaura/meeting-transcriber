@@ -1,15 +1,15 @@
 """
 STT 전사기 모듈 (Speech-to-Text Transcriber Module)
 
-목적: mlx-whisper를 사용하여 한국어 오디오를 텍스트 세그먼트로 전사한다.
+목적: 로컬 Cohere 또는 Whisper 모델로 오디오를 전사한다.
 주요 기능:
-    - whisper-medium-ko-zeroth 모델 기반 한국어 전사
+    - 모델별 원문과 단어 시각 보존
     - ModelLoadManager를 통한 모델 라이프사이클 관리 (뮤텍스)
     - 세그먼트별 타임스탬프 포함 결과 반환
     - 유니코드 NFC 정규화로 한국어 텍스트 일관성 보장
     - 비동기(async) 인터페이스 지원
     - JSON 체크포인트 저장 지원
-의존성: mlx-whisper, config 모듈, core/model_manager 모듈
+의존성: mlx-audio, mlx-whisper, config 모듈, core/model_manager 모듈
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ import stat
 import unicodedata
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -34,11 +34,18 @@ from core.audio_quality import (
     AudioQualityStatus,
     validate_audio_quality,
 )
+from core.channel_attribution import restore_echo_windows
 from core.io_utils import atomic_write_json
 from core.model_manager import ModelLoadManager, await_native_inference, get_model_manager
 from core.preflight import run_preflight
 from core.retry_policy import NonRetryableError, TranscriptionTimeoutError
-from core.whisper_backend import ThreadBoundWhisperBackend
+from core.stt_model_registry import local_stt_engine
+from core.stt_words import TimedWord, aligned_words
+from core.whisper_backend import (
+    ThreadBoundCohereBackend,
+    ThreadBoundSTTBackend,
+    ThreadBoundWhisperBackend,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +68,7 @@ class TranscriptSegment:
     avg_logprob: float = 0.0
     no_speech_prob: float = 0.0
     speaker: str | None = None
+    words: list[TimedWord] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         """딕셔너리로 변환한다 (JSON 직렬화용).
@@ -75,6 +83,7 @@ class TranscriptSegment:
             "avg_logprob": self.avg_logprob,
             "no_speech_prob": self.no_speech_prob,
             "speaker": self.speaker,
+            **({"words": self.words} if self.words else {}),
         }
 
 
@@ -96,6 +105,7 @@ class TranscriptResult:
     provider: str = "local"
     model: str = ""
     separate_mic_track: bool = False
+    echo_windows: list[tuple[float, float, float]] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """딕셔너리로 변환한다 (JSON 직렬화/체크포인트 저장용).
@@ -111,6 +121,7 @@ class TranscriptResult:
             "provider": self.provider,
             "model": self.model,
             **({"separate_mic_track": True} if self.separate_mic_track else {}),
+            **({"echo_windows": self.echo_windows} if self.echo_windows is not None else {}),
         }
 
     def save_checkpoint(self, output_path: Path) -> None:
@@ -152,6 +163,7 @@ class TranscriptResult:
             provider=data.get("provider", "local"),
             model=data.get("model", ""),
             separate_mic_track=data.get("separate_mic_track") is True,
+            echo_windows=restore_echo_windows(data.get("echo_windows")),
         )
 
 
@@ -173,7 +185,7 @@ class AudioAdmissionError(TranscriptionError, NonRetryableError):
 
 
 class ModelNotAvailableError(TranscriptionError):
-    """mlx-whisper 모델을 로드할 수 없을 때 발생한다."""
+    """로컬 전사 엔진을 로드할 수 없을 때 발생한다."""
 
 
 class EmptyAudioError(TranscriptionError):
@@ -336,9 +348,9 @@ def open_audio_path_no_symlinks(
 
 
 class Transcriber:
-    """mlx-whisper 기반 한국어 STT 전사기.
+    """Cohere 및 Whisper 기반 로컬 STT 전사기.
 
-    ModelLoadManager를 통해 whisper 모델의 메모리 라이프사이클을 관리하고,
+    ModelLoadManager를 통해 로컬 전사 모델의 메모리 라이프사이클을 관리하고,
     config.yaml의 STT 설정에 따라 전사를 수행한다.
 
     Args:
@@ -369,6 +381,7 @@ class Transcriber:
         self._model_name = self._config.stt.resolve_model_path(
             base_dir=self._config.paths.resolved_base_dir
         )
+        self._engine = local_stt_engine(self._config.stt.model_name)
         self._language = self._config.stt.language
         self._beam_size = self._config.stt.beam_size
         self._batch_size = self._config.stt.batch_size  # 향후 mlx-whisper batch 지원 대비 캐싱
@@ -385,6 +398,28 @@ class Transcriber:
             f"language={self._language}, beam_size={self._beam_size}, "
             f"batch_size={self._batch_size}, word_timestamps={self._word_timestamps}"
         )
+
+    def _load_backend(self) -> ThreadBoundSTTBackend:
+        """선택한 모델만 기존 취소 안전 lease의 전용 스레드에서 로드한다."""
+        if self._engine == "cohere":
+
+            def load_cohere() -> Any:
+                """Metal을 확인한 뒤에만 모델 가중치를 연다."""
+                if not run_preflight().can_use_mlx:
+                    raise ModelNotAvailableError(
+                        "Cohere 전사에 필요한 Apple Silicon Metal을 사용할 수 없습니다."
+                    )
+                try:
+                    from core.cohere_backend import CohereBackend
+
+                    return CohereBackend(self._model_name)
+                except ImportError as exc:
+                    raise ModelNotAvailableError(
+                        "Cohere 전사에는 mlx-audio 0.6.10이 필요합니다."
+                    ) from exc
+
+            return ThreadBoundCohereBackend(load_cohere)
+        return ThreadBoundWhisperBackend(self._load_whisper_module)
 
     def _load_whisper_module(self) -> Any:
         """mlx_whisper 모듈을 임포트하여 반환한다.
@@ -531,7 +566,7 @@ class Transcriber:
         return unicodedata.normalize("NFC", text.strip())
 
     def _parse_segments(self, raw_result: dict[str, Any]) -> list[TranscriptSegment]:
-        """mlx_whisper의 원시 결과를 TranscriptSegment 리스트로 변환한다.
+        """로컬 STT의 원시 결과를 TranscriptSegment 리스트로 변환한다.
 
         word_timestamps=True일 때 세그먼트 내 words 배열에서
         세밀한 시작/종료 시간을 추출하여 30초 고정 윈도우 문제를 해결한다.
@@ -557,13 +592,9 @@ class Transcriber:
             text = self._normalize_korean_text(text)
 
             # word_timestamps가 있으면 세밀한 타임스탬프 사용
-            words = seg.get("words")
-            if words and len(words) > 0:
-                start = float(words[0].get("start", seg.get("start", 0.0)))
-                end = float(words[-1].get("end", seg.get("end", 0.0)))
-            else:
-                start = float(seg.get("start", 0.0))
-                end = float(seg.get("end", 0.0))
+            words = aligned_words(text, seg.get("words"))
+            start = words[0]["start"] if words else float(seg.get("start", 0.0))
+            end = words[-1]["end"] if words else float(seg.get("end", 0.0))
 
             segments.append(
                 TranscriptSegment(
@@ -572,6 +603,7 @@ class Transcriber:
                     end=end,
                     avg_logprob=float(seg.get("avg_logprob", 0.0)),
                     no_speech_prob=float(seg.get("no_speech_prob", 0.0)),
+                    words=words,
                 )
             )
 
@@ -695,7 +727,7 @@ class Transcriber:
     ) -> TranscriptResult:
         """오디오 파일을 한국어로 전사한다.
 
-        ModelLoadManager를 통해 whisper 모델을 로드하고,
+        ModelLoadManager를 통해 로컬 전사 모델을 로드하고,
         전사 완료 후 모델을 언로드한다. 전사 작업은 별도 스레드에서
         실행하여 이벤트 루프를 블로킹하지 않는다.
 
@@ -734,17 +766,23 @@ class Transcriber:
         try:
             # 모델 로드 대기 중 교체되는 입력을 최대한 일찍 차단한다.
             self._assert_audio_identity(audio_path, audio_identity)
-            async with self._manager.acquire(
-                "whisper", lambda: ThreadBoundWhisperBackend(self._load_whisper_module)
-            ) as whisper_module:
+            async with self._manager.acquire(self._engine, self._load_backend) as whisper_module:
                 # acquire()가 모델을 로드하는 동안에도 파일이 바뀔 수 있으므로
                 # mlx-whisper가 경로를 열기 직전에 다시 확인한다.
                 self._assert_audio_identity(audio_path, audio_identity)
                 # 전사를 별도 스레드에서 실행 (CPU/GPU 집약 작업)
-                if prepared_recording_track:
+                if prepared_recording_track or self._engine == "cohere":
                     # 앱의 분리 녹음은 Whisper가 지원하는 greedy로 바로 실행한다.
                     # 재전사에서 한 구간만 지정해도 해당 PCM만 읽는다.
-                    kwargs = self._build_transcribe_kwargs(whisper_module, vad_clip_timestamps)
+                    if self._engine == "cohere":
+                        kwargs = {
+                            "language": self._language,
+                            "word_timestamps": self._word_timestamps,
+                        }
+                        if vad_clip_timestamps:
+                            kwargs["clip_timestamps"] = vad_clip_timestamps
+                    else:
+                        kwargs = self._build_transcribe_kwargs(whisper_module, vad_clip_timestamps)
                     raw_result = await asyncio.wait_for(
                         await_native_inference(
                             whisper_module.transcribe,

@@ -30,17 +30,19 @@ class ChannelActivity:
         self._since: dict[str, float] = {}
         self._active: dict[str, deque[tuple[float, float]]] = {"mic": deque(), "system": deque()}
         self.quiet: str | None = None
+        self.weak: str | None = None
 
     def observe(self, now: float, mic: float, system: float) -> None:
         elapsed = now - self._last
         self._last = now
         self.quiet = None
+        self.weak = None
         for channel, level, other in (("mic", mic, system), ("system", system, mic)):
             activity = self._active[channel]
-            if elapsed > 2 or level > -85:
+            if elapsed > 2 or elapsed < 0 or level > -70:
                 self._since.pop(channel, None)
                 activity.clear()
-            if level > -85:
+            if level > -70:
                 continue
             since = self._since.setdefault(channel, now)
             if other >= -55 and 0 < elapsed <= 2:
@@ -53,7 +55,10 @@ class ChannelActivity:
                 and now - activity[-1][0] <= 3
                 and sum(dt for _, dt in activity) >= 5
             ):
-                self.quiet = channel
+                if level <= -85:
+                    self.quiet = channel
+                else:
+                    self.weak = channel
 
 
 class ZoomCaptureSession:

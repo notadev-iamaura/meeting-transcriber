@@ -7,6 +7,7 @@ import os
 import re
 import sqlite3
 import stat
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -202,7 +203,7 @@ def index_health(config: Any, collection: Any, meeting_id: str) -> str:
         db_path = config.paths.resolved_meetings_db
         if not db_path.is_file() or db_path.is_symlink():
             return "incomplete"
-        with sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True) as conn:
+        with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)) as conn:
             rows = conn.execute(
                 "SELECT chunk_id FROM chunks_fts WHERE meeting_id = ?", (meeting_id,)
             ).fetchall()

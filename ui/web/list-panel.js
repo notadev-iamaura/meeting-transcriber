@@ -334,7 +334,7 @@
                 });
 
                 async function _refreshOutcomeTracks() {
-                    if (!outcome || !outcome.saved || outcome.short_recording || outcomeQuery || outcomeNotice.hidden) return;
+                    if (!outcome || !outcome.saved || outcome.short_recording || outcome.low_signal || outcomeQuery || outcomeNotice.hidden) return;
                     var current = outcome;
                     outcomeQuery = current;
                     try {
@@ -408,12 +408,13 @@
                         }
                         App.safeText(document.getElementById("recordingOutcomeTitle"), title);
                         var message = detail.saved ? "전사 상태 확인 중…" : detail.reason + " 전사를 시작하지 않았습니다.";
-                        if (detail.short_recording) {
+                        if (detail.short_recording || detail.low_signal) {
                             message = detail.reason + "\n" + files.join(", ");
                             var homeShortFolder = document.getElementById("homeShortFolder");
                             if (homeShortFolder) homeShortFolder.hidden = false;
                         }
-                        shortFolder.hidden = !detail.short_recording;
+                        shortFolder.hidden = !(detail.short_recording || detail.low_signal);
+                        shortFolder.textContent = detail.low_signal ? "보관 원본 폴더 열기" : "짧은 녹음 폴더 열기";
                         App.safeText(document.getElementById("recordingOutcomeMessage"), message);
                         _setRecordingText("recordingOutcomeGaps", App.formatRecordingGaps(detail.gaps));
                         var links = document.getElementById("recordingOutcomeLinks");
@@ -564,9 +565,20 @@
                         quiet = "상대 음량 낮음";
                         notes.push("Zoom·시스템 소리가 한동안 작습니다. 상대방이 말하고 있다면 Zoom의 스피커 설정을 확인하세요.");
                     }
+                    if (!recovering && !quiet && detail.weak_channel) {
+                        quiet = detail.weak_channel === "mic" ? "마이크 신호 약함" : "상대 신호 약함";
+                        notes.push("한쪽에 매우 작은 소리만 들어옵니다. 대화 중이라면 입력과 출력 장치를 확인하세요.");
+                    }
+                    var sources = {zoom_split: "내 마이크와 Zoom 분리", split: "마이크와 시스템 분리",
+                        mixed: "마이크와 시스템 혼합", multi: "마이크와 시스템 개별 파일",
+                        system: "시스템 소리만", mic: "마이크만"};
+                    var source = sources[detail.capture_mode] || "입력 확인 중";
+                    if (!recovering && ["system", "mic", "mixed"].indexOf(detail.capture_mode) >= 0) {
+                        notes.push("현재 입력에서는 내 목소리와 상대 소리를 별도 채널로 저장할 수 없습니다.");
+                    }
                     _setRecordingText("recordingPillLabel", label + (quiet ? " · " + quiet : ""));
                     _setRecordingText("recordingOverlayTitle", label);
-                    _setRecordingText("recordingSourceLabel", recovering ? label : label + " · 시스템 오디오");
+                    _setRecordingText("recordingSourceLabel", recovering ? label : label + " · " + source);
                     _setRecordingText("recordingContinuity", notes.join("\n"));
                 }
 

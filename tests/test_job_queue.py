@@ -17,6 +17,8 @@ SQLite 작업 큐 테스트 모듈 (Job Queue Test Module)
 from __future__ import annotations
 
 import os
+import sqlite3
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -1537,6 +1539,94 @@ class TestStateMachine:
 
 class TestConnectionManagement:
     """DB 연결 관리 테스트."""
+
+    @pytest.mark.parametrize("write", [False, True], ids=["read", "batch-event"])
+    def test_close_waits_for_inflight_sql(
+        self, queue: JobQueue, monkeypatch: pytest.MonkeyPatch, write: bool
+    ) -> None:
+        """연결을 얻은 직후 종료해도 읽기·중첩 조회·커밋까지 모두 마쳐야 한다."""
+        queue.save_batch_receipt({"request_id": "r1", "meeting_ids": ["m1"]})
+        ready = threading.Event()
+        resume = threading.Event()
+        original = queue._ensure_connection
+
+        def pause_before_sql() -> sqlite3.Connection:
+            """SQLite 내부가 아닌 첫 SQL 직전에 멈춰 구버전도 안전하게 검증한다."""
+            conn = original()
+            if not ready.is_set():
+                ready.set()
+                assert resume.wait(5)
+            return conn
+
+        monkeypatch.setattr(queue, "_ensure_connection", pause_before_sql)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            if write:
+                work = pool.submit(queue.record_batch_event, "m1", {"status": "running"}, "r1")
+            else:
+                work = pool.submit(queue.get_all_jobs)
+            try:
+                assert ready.wait(5)
+                shutdown = pool.submit(queue.close)
+                with queue._lifecycle:
+                    assert queue._lifecycle.wait_for(lambda: queue._closing, timeout=5)
+                assert not shutdown.done()
+                with pytest.raises(JobQueueError, match="종료"):
+                    queue.get_pending_jobs()
+            finally:
+                resume.set()
+            work.result(timeout=5)
+            shutdown.result(timeout=5)
+
+        assert not queue._all_conns
+        queue.initialize()
+        events = queue.get_batch_receipts("r1")[0]["events"]
+        assert [event["status"] for event in events] == (["running"] if write else [])
+        assert original().execute("PRAGMA quick_check").fetchone()[0] == "ok"
+
+    def test_reopen_on_reused_worker(self, queue: JobQueue) -> None:
+        """같은 큐를 다시 열 때 풀에 남은 스레드에서 닫힌 연결을 재사용하지 않는다."""
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            job_id = pool.submit(queue.add_job, "m1", "test.wav").result(timeout=5)
+            queue.close()
+            queue.close()
+            queue.initialize()
+            queue.initialize()
+            assert pool.submit(queue.get_job, job_id).result(timeout=5).meeting_id == "m1"
+            assert len(queue._all_conns) == 2
+
+    def test_duplicate_does_not_block_next_writer(self, queue: JobQueue) -> None:
+        """중복 등록 실패 뒤 쓰기 트랜잭션을 남기지 않는다."""
+        queue.add_job("m1", "first.wav")
+        with pytest.raises(JobQueueError, match="중복"):
+            queue.add_job("m1", "duplicate.wav")
+        assert not queue._ensure_connection().in_transaction
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            job_id = pool.submit(queue.add_job, "m2", "other.wav").result(timeout=5)
+        assert queue.get_job(job_id).meeting_id == "m2"
+
+    def test_failed_initialize_releases_connection(
+        self, db_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """초기화 실패 후 반쯤 열린 연결을 남기지 않고 재시도할 수 있다."""
+        queue = JobQueue(db_path)
+        failed: list[sqlite3.Connection] = []
+
+        def fail_migration(conn: sqlite3.Connection) -> None:
+            failed.append(conn)
+            raise sqlite3.OperationalError("migration failed")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(queue, "_ensure_schema_migrations", fail_migration)
+            with pytest.raises(JobQueueError, match="migration failed"):
+                queue.initialize()
+        assert not queue._all_conns
+        with pytest.raises(sqlite3.ProgrammingError):
+            failed[0].execute("SELECT 1")
+        queue.initialize()
+        try:
+            assert queue.get_all_jobs() == []
+        finally:
+            queue.close()
 
     def test_ensure_connection_without_init_raises(self, db_path: Path) -> None:
         """initialize() 없이 연결 확인 시 에러가 발생하는지 확인한다."""
