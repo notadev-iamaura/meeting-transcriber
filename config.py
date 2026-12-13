@@ -827,6 +827,8 @@ class SplitTrackProcessingConfig(BaseModel):
     echo_max_delay_ms: int = Field(default=1000, ge=40, le=1000)
     adaptive_echo_delay: bool = True
     cross_check_words: bool = True
+    mic_boundary_seconds: float = Field(default=0.5, ge=0, le=0.5)
+    short_reply_limit: int = Field(default=12, ge=0, le=32)
     speech_floor_dbfs: float = Field(default=-67.0, ge=-80, le=-45)
     max_gain_db: float = Field(default=32.0, ge=0, le=42)
     silence_gap_seconds: float = Field(default=5.0, ge=1, le=45)

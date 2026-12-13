@@ -254,6 +254,8 @@ recording:
     echo_max_delay_ms: 1000                     # 마이크에 돌아온 재생음을 찾는 최대 지연(ms)
     adaptive_echo_delay: true                  # 짧은 지연이 안정적일 때만 기존 상한 안에서 탐색 범위 축소
     cross_check_words: true                    # 두 채널에 겹친 단어의 시각과 원음 대조
+    mic_boundary_seconds: 0.5                  # 두 마이크 행의 경계를 넘어 비교할 최대 간격. 0이면 해제
+    short_reply_limit: 12                      # 로컬 Cohere에서 회의당 다시 들을 짧은 응답 수. 0이면 해제
     speech_floor_dbfs: -67.0                    # 짧은 유효 구간을 찾는 최소 음량
     max_gain_db: 32.0
     silence_gap_seconds: 5.0

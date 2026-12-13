@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+from bisect import bisect_left, bisect_right
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,7 +20,7 @@ if TYPE_CHECKING:
     from soundfile import SoundFile
 
     from config import SplitTrackProcessingConfig
-    from steps.transcriber import AudioFileIdentity
+    from steps.transcriber import AudioFileIdentity, TranscriptSegment
 
 logger = logging.getLogger(__name__)
 
@@ -259,6 +260,73 @@ def extract_recording_tracks(
             logger.info(f"마이크 전사용 사본에서 검증된 스피커 누설 감소: {echo_blocks}개 구간")
 
     return {channel: path for channel, path in paths.items() if channel in audible}
+
+
+def _replay_dominates(mic: NDArray[np.float32], remote: NDArray[np.float32], frame: int) -> bool:
+    """긴 구간의 평균에 짧은 겹말이 묻히지 않도록 80ms마다 원음 일치를 재확인한다."""
+    import numpy as np
+
+    if len(mic) != len(remote) or len(mic) < 3 * frame:
+        return False
+    a, b = mic.astype(np.float64), remote.astype(np.float64)
+    energy = float(a @ a) * float(b @ b)
+    cross = float(a @ b)
+    if energy <= 0 or cross**2 < 0.92**2 * energy:
+        return False
+    starts = np.arange(0, len(a), frame)
+    x, y = np.add.reduceat(a * a, starts), np.add.reduceat(b * b, starts)
+    active = x > np.diff(starts, append=len(a)) * 1e-5
+    if np.count_nonzero(active) < 3:
+        return False
+    correlation = np.sign(cross) * np.add.reduceat(a * b, starts)
+    return bool(np.all(correlation[active] > 0.80 * np.sqrt(x[active] * y[active])))
+
+
+def dominant_mic_rows(
+    path: Path,
+    expected: AudioFileIdentity,
+    segments: list[TranscriptSegment],
+    windows: list[EchoWindow],
+) -> list[int]:
+    """반사음과 압축으로 에코가 남아도 원음이 재생 신호와 계속 같으면 화자 확정을 보류한다."""
+    import numpy as np
+    import soundfile as sf
+
+    from steps.transcriber import open_audio_path_no_symlinks
+
+    result: list[int] = []
+    ends = [end + delay for _, end, delay in windows]
+    with open_audio_path_no_symlinks(path) as (fd, identity), sf.SoundFile(fd, closefd=False) as f:
+        if identity != expected or not matches_track_layout(f):
+            return []
+        rate = f.samplerate
+        for i, segment in enumerate(segments):
+            if segment.speaker != SELF_SPEAKER or segment.recovered_reply:
+                continue
+            if not 0 < segment.end - segment.start <= 60:
+                continue
+            first = bisect_left(ends, segment.start - 0.5)
+            last = bisect_right(ends, segment.end + 1.5)
+            lags = [
+                delay
+                for start, _, delay in windows[first:last]
+                if start + delay < segment.end + 0.5
+            ]
+            if len(lags) < 3 or max(lags) - min(lags) > 0.004:
+                continue
+            delay = round(float(np.median(lags)) * rate)
+            left, right = round(segment.start * rate), round(segment.end * rate)
+            if left < delay or right > f.frames:
+                continue
+            f.seek(left - delay)
+            data = f.read(right - left + delay, dtype="float32", always_2d=True)
+            if len(data) != right - left + delay:
+                continue
+            if _replay_dominates(
+                data[delay:, MIC_CHANNEL], data[: right - left, SYSTEM_CHANNEL], round(rate * 0.08)
+            ):
+                result.append(i)
+    return result
 
 
 def _frame_power(samples: NDArray[np.float32], frame_size: int) -> NDArray[np.float64]:
