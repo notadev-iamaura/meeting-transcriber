@@ -21,6 +21,23 @@ REVIEW_SPEAKER = "화자 확인 필요"
 EchoWindow = tuple[float, float, float]
 
 
+def restore_echo_windows(raw: object) -> list[EchoWindow] | None:
+    """파형 근거가 손상된 체크포인트는 단어 대조를 건너뛴다. 정상적인 빈 목록은 유지한다."""
+    if not isinstance(raw, list):
+        return None
+    result: list[EchoWindow] = []
+    for row in raw:
+        if not isinstance(row, list) or len(row) != 3:
+            return None
+        if any(type(value) not in (int, float) for value in row):
+            return None
+        left, right, delay = row
+        if not (0 <= delay <= 1 and -delay <= left < right and right - left <= 1.000001):
+            return None
+        result.append((left, right, delay))
+    return result
+
+
 def replay_windows(
     mic: NDArray[np.float32], reference: NDArray[np.float32], rate: int, offset: int
 ) -> list[EchoWindow]:
@@ -73,6 +90,14 @@ def _mid(word: TimedWord) -> float:
     return (word["start"] + word["end"]) * 0.5
 
 
+def _bounded_words(segment: TranscriptSegment) -> list[TimedWord]:
+    """양쪽 모두 발화 구간 안에서 원문을 복원하는 단어만 대조한다."""
+    words = aligned_words(segment.text, getattr(segment, "words", None))
+    if words and segment.start <= words[0]["start"] and words[-1]["end"] <= segment.end:
+        return words
+    return []
+
+
 @dataclass(frozen=True)
 class MicPart:
     text: str
@@ -85,7 +110,7 @@ class ChannelComparison:
     """한 마이크 행을 여러 상대 행에 맞춘다. 원문을 재구성할 수 없는 단어는 사용하지 않는다."""
 
     def __init__(self, remote: list[TranscriptSegment], windows: list[EchoWindow]) -> None:
-        self.words = sorted((w for s in remote for w in aligned_words(s.text, s.words)), key=_mid)
+        self.words = sorted((w for s in remote for w in _bounded_words(s)), key=_mid)
         self.times = [_mid(w) for w in self.words]
         self.windows = sorted(windows)
         self.starts = [v[0] for v in self.windows]
@@ -97,8 +122,8 @@ class ChannelComparison:
     def split(self, segment: TranscriptSegment) -> list[MicPart]:
         """공통 문자열 중 시각·파형이 맞는 온전한 단어만 접고 다른 말은 원래 순서로 남긴다."""
         original = [MicPart(segment.text, segment.start, segment.end, "keep")]
-        words = aligned_words(segment.text, segment.words)
-        if not words or words[0]["start"] < segment.start or words[-1]["end"] > segment.end:
+        words = _bounded_words(segment)
+        if not words:
             return original
         lo = bisect_left(self.times, segment.start - 1)
         hi = bisect_right(self.times, segment.end + 1)
@@ -126,6 +151,11 @@ class ChannelComparison:
             matches = []
             for i in whole:
                 js = pairs[i]
+                # 공백·문장부호를 없애면 소수점, 부호, 단위와 더 긴 수의 일부가 같아진다.
+                if any(c.isdigit() for c in own_tokens[i]) and (
+                    js[0] != js[-1] or words[i]["word"].strip() != far[js[0]]["word"].strip()
+                ):
+                    continue
                 mid = _mid(words[i])
                 ref = (_mid(far[js[0]]) + _mid(far[js[-1]])) * 0.5
                 if abs(mid - ref) <= 0.25:

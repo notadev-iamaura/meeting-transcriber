@@ -468,6 +468,7 @@ def _seed_mic_echo_meeting(base_dir: Path, meeting_id: str) -> Path:
         )
     ]
     transcript["separate_mic_track"] = True
+    transcript["echo_folds"] = [{"text": "상대방의 앞선 설명입니다", "start": 238.5, "end": 241.5}]
     path.write_text(json.dumps(transcript, ensure_ascii=False))
     return path
 
@@ -498,6 +499,11 @@ def test_mic_echo_review_fold_search_and_original(page: Page, test_base_dir: Pat
     expect(rows).to_have_count(6)
     expect(rows.nth(0).locator(".mic-echo-label")).to_contain_text("00:18")
     expect(rows.nth(5).locator(".mic-echo-label")).to_have_text("숫자 표기 다름 · 참석자 2 03:58")
+    folded = page.locator("#viewerMicFolds")
+    folded.locator("summary").click()
+    expect(folded).to_contain_text("상대방의 앞선 설명입니다")
+    expect(folded.get_by_role("button", name="내 마이크 듣기")).to_be_visible()
+    expect(folded.get_by_role("button", name="상대 음성 듣기")).to_be_visible()
     toggle = page.locator("#viewerMicEchoToggle")
     expect(toggle).to_have_text("중복 후보 1개 접기")
     toggle.click()
@@ -530,6 +536,9 @@ def test_mic_echo_review_fold_search_and_original(page: Page, test_base_dir: Pat
     expect(rows.nth(0)).to_be_visible()
     audio.unlink()
     page.reload()
+    folded.locator("summary").click()
+    expect(folded).to_contain_text("상대방의 앞선 설명입니다")
+    expect(folded.locator("button:visible")).to_have_count(0)
     expect(rows.nth(5).locator(".mic-echo-label")).to_be_visible()
     expect(rows.nth(5).get_by_role("button", name="내 마이크 듣기")).to_be_hidden()
     expect(rows.nth(5).get_by_role("button", name="상대 음성 듣기")).to_be_hidden()

@@ -710,6 +710,7 @@
             var expired = Boolean(this._lastMeetingData && this._lastMeetingData.audio_expired_at);
             els.trackChoice.hidden = expired || !this._splitPlayback;
             els.timeline.classList.toggle("has-split-playback", !els.trackChoice.hidden);
+            els.micFolds.classList.toggle("has-split-playback", !els.trackChoice.hidden);
             if (this._playingInterval && (expired || (!this._splitPlayback && this._playingInterval.track))) {
                 this._stopUtterancePlayback();
             }
@@ -1809,18 +1810,20 @@
             folds.forEach(function (part) {
                 var item = document.createElement("li");
                 item.textContent = App.formatTime(part.start) + "  " + part.text + " ";
-                if (self._splitPlayback && (!self._lastMeetingData || !self._lastMeetingData.audio_expired_at)) {
-                    ["mic", "system"].forEach(function (track) {
-                        var button = document.createElement("button");
-                        button.type = "button";
-                        button.className = "viewer-action-btn";
-                        button.textContent = track === "mic" ? "내 마이크 듣기" : "상대 음성 듣기";
-                        button.addEventListener("click", function () {
-                            self._toggleInterval(Math.max(0, part.start - 0.5), part.end + 0.5, item, button, track);
-                        });
-                        item.appendChild(button);
+                // 전사문과 마이크 상태의 도착 순서에 관계없이 재생 가능할 때만 표시한다.
+                var comparison = document.createElement("div");
+                comparison.className = "mic-echo-comparison";
+                ["mic", "system"].forEach(function (track) {
+                    var button = document.createElement("button");
+                    button.type = "button";
+                    button.className = "viewer-action-btn";
+                    button.textContent = track === "mic" ? "내 마이크 듣기" : "상대 음성 듣기";
+                    button.addEventListener("click", function () {
+                        self._toggleInterval(Math.max(0, part.start - 0.5), part.end + 0.5, item, button, track);
                     });
-                }
+                    comparison.appendChild(button);
+                });
+                item.appendChild(comparison);
                 list.appendChild(item);
             });
         };

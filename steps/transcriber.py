@@ -34,6 +34,7 @@ from core.audio_quality import (
     AudioQualityStatus,
     validate_audio_quality,
 )
+from core.channel_attribution import restore_echo_windows
 from core.io_utils import atomic_write_json
 from core.model_manager import ModelLoadManager, await_native_inference, get_model_manager
 from core.preflight import run_preflight
@@ -162,7 +163,7 @@ class TranscriptResult:
             provider=data.get("provider", "local"),
             model=data.get("model", ""),
             separate_mic_track=data.get("separate_mic_track") is True,
-            echo_windows=data.get("echo_windows"),
+            echo_windows=restore_echo_windows(data.get("echo_windows")),
         )
 
 

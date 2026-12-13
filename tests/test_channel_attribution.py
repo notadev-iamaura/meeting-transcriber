@@ -103,6 +103,42 @@ async def test_different_amount_and_short_agreement_survive() -> None:
     assert all("30명" not in row["text"] for row in merged.echo_folds)
 
 
+@pytest.mark.parametrize(
+    ("remote", "local"),
+    [("15배", "1.5배"), ("10%", "-10%"), ("10", "10%"), ("13명", "3명"), ("1.5배", "15배")],
+)
+async def test_quantity_correction_is_not_echo(remote: str, local: str) -> None:
+    """숫자·부호가 다른 마이크 쪽 정정 발언은 긴 공통 문장 옆에서도 남긴다."""
+    tx, dia = _inputs()
+    common = "다음 분기 매출 성장 목표를 확인했습니다"
+    tx.segments = [_segment(f"{remote} {common}", 0), _segment(f"{local} {common}", 0.03, "나")]
+    result = await Merger().merge(tx, dia)
+    assert [row.text for row in result.utterances if row.speaker == "나"] == [local]
+    assert [row["text"] for row in result.echo_folds] == [common]
+
+
+@pytest.mark.parametrize("windows", [[[]], [["0", 1, 0]], [[0, 1, -1]], [[0, 80, 0]], [None]])
+async def test_invalid_waveform_evidence_keeps_original(tmp_path: Path, windows: list) -> None:
+    """체크포인트의 파형 정보가 손상되면 기존 전사문을 그대로 보존한다."""
+    tx, dia = _inputs()
+    tx.echo_windows = windows
+    path = tmp_path / "stt.json"
+    tx.save_checkpoint(path)
+    restored = TranscriptResult.from_checkpoint(path)
+    result = await Merger().merge(restored, dia)
+    assert not result.echo_folds
+    assert [row.text for row in result.utterances if row.speaker == "나"] == [tx.segments[-1].text]
+
+
+async def test_invalid_remote_word_times_do_not_support_folding() -> None:
+    tx, dia = _inputs()
+    tx.segments[0].start = 10
+    tx.segments[0].end = 11
+    result = await Merger().merge(tx, dia)
+    assert not result.echo_folds
+    assert [row.text for row in result.utterances if row.speaker == "나"] == [tx.segments[-1].text]
+
+
 async def test_split_speaker_accumulation_and_ambiguous_word() -> None:
     tx, dia = _inputs()
     tx.segments = [_segment("자료 말씀", 0)]
