@@ -129,7 +129,8 @@ def _isolate(
 def _power(samples: NDArray[np.float32]) -> NDArray[np.float64]:
     """원본과 분리 신호의 완전한 20ms 프레임을 같은 경계에서 비교한다."""
     frames = samples[: len(samples) // _FRAME * _FRAME].reshape(-1, _FRAME)
-    return np.mean(np.square(frames, dtype=np.float64), axis=1)
+    powers: NDArray[np.float64] = np.mean(np.square(frames, dtype=np.float64), axis=1)
+    return powers
 
 
 def _candidate(
