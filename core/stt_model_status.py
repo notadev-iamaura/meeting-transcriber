@@ -19,7 +19,7 @@ import time
 from enum import StrEnum
 from pathlib import Path
 
-from .stt_model_registry import STTModelSpec, get_manual_import_dir
+from .stt_model_registry import STT_MODELS, STTModelSpec, get_manual_import_dir
 
 logger = logging.getLogger(__name__)
 
@@ -138,6 +138,11 @@ def resolve_hf_cached_snapshot(repo_id: str) -> str | None:
     if not snapshots_dir.is_dir():
         return None
 
+    spec = next((item for item in STT_MODELS if item.hf_source == repo_id), None)
+    if spec and spec.revision:
+        pinned = snapshots_dir / spec.revision
+        return str(pinned) if all((pinned / f).is_file() for f in spec.required_files) else None
+
     refs_main = cache_path / "refs" / "main"
     if refs_main.is_file():
         try:
@@ -188,15 +193,13 @@ def _check_manual_import(spec: STTModelSpec, base_dir: str | Path | None = None)
     해당 경로를 READY 로 판정한다.
 
     Returns:
-        True: weights.safetensors + config.json 모두 존재
+        True: 해당 모델의 필수 파일이 모두 존재
         False: 디렉토리 없음 또는 필수 파일 누락
     """
     manual_dir = _get_manual_import_path(spec, base_dir=base_dir)
     if not manual_dir.exists():
         return False
-    weights = manual_dir / "weights.safetensors"
-    config = manual_dir / "config.json"
-    return weights.exists() and config.exists()
+    return all((manual_dir / name).is_file() for name in spec.required_files)
 
 
 def get_effective_model_path(spec: STTModelSpec, base_dir: str | Path | None = None) -> str:
@@ -207,8 +210,7 @@ def get_effective_model_path(spec: STTModelSpec, base_dir: str | Path | None = N
         2. HF repo ID가 로컬 캐시에 있으면 cached snapshot 절대경로
         3. 아니면 spec.model_path (HF repo ID 또는 로컬 양자화 경로)
 
-    mlx-whisper의 `path_or_hf_repo=` 인자는 로컬 경로와 HF repo ID를
-    모두 받아들이므로 둘 다 이 한 값을 사용한다.
+    로컬 전사 엔진은 유효한 캐시가 있으면 해당 경로를 그대로 사용한다.
 
     Args:
         spec: STTModelSpec 메타데이터.
@@ -258,15 +260,8 @@ def get_model_status(spec: STTModelSpec, base_dir: str | Path | None = None) -> 
     if not path.exists():
         return ModelStatus.NOT_DOWNLOADED
 
-    weights = path / "weights.safetensors"
-    config = path / "config.json"
-    if not weights.exists() or not config.exists():
-        logger.debug(
-            "모델 무결성 검사 실패 (%s): weights=%s, config=%s",
-            spec.id,
-            weights.exists(),
-            config.exists(),
-        )
+    if not all((path / name).is_file() for name in spec.required_files):
+        logger.debug(f"모델 필수 파일 누락: {spec.id}")
         return ModelStatus.NOT_DOWNLOADED
 
     return ModelStatus.READY

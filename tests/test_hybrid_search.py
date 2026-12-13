@@ -475,6 +475,30 @@ class TestSearchFts:
         texts = [r["text"] for r in results]
         assert any("프로젝트" in t for t in texts)
 
+    def test_search_closes_readonly_connection(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """조회마다 읽기 전용으로 열고, 빈 쿼리로 중간 반환해도 즉시 닫는다."""
+        db_path = tmp_path / "회의 #1.db"
+        self._setup_fts_db(db_path)
+        connect = sqlite3.connect
+        opened: list[sqlite3.Connection] = []
+
+        def capture(database: str, **kwargs: Any) -> sqlite3.Connection:
+            conn = connect(database, **kwargs)
+            opened.append(conn)
+            with pytest.raises(sqlite3.OperationalError, match="readonly"):
+                conn.execute("CREATE TABLE forbidden (id INTEGER)")
+            return conn
+
+        monkeypatch.setattr(sqlite3, "connect", capture)
+        assert _search_fts("프로젝트", db_path, 5, strict=True)
+        assert not _search_fts("", db_path, 5, strict=True)
+        assert len(opened) == 2
+        for conn in opened:
+            with pytest.raises(sqlite3.ProgrammingError):
+                conn.execute("SELECT 1")
+
     def test_복수_키워드_검색(self, tmp_path: Path) -> None:
         """복수 키워드(OR)로 검색한다."""
         db_path = tmp_path / "test.db"
@@ -646,9 +670,6 @@ class TestHybridSearchEngine:
         engine._chroma_collection = None
         engine._chroma_lock = threading.Lock()
 
-        # PERF: FTS5 SQLite 연결 캐시 (테스트에서는 None으로 설정)
-        engine._fts_conn = None
-        engine._fts_conn_lock = threading.Lock()
         return engine
 
     @pytest.mark.asyncio
@@ -1015,9 +1036,6 @@ class TestPerformanceOptimizations:
         engine._chroma_collection = None
         engine._chroma_lock = threading.Lock()
 
-        # PERF: FTS5 SQLite 연결 캐시
-        engine._fts_conn = None
-        engine._fts_conn_lock = threading.Lock()
         return engine
 
     @pytest.mark.asyncio

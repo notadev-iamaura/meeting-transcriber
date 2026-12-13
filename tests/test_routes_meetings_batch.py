@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -109,7 +110,7 @@ def _assert_local_stt_batch_snapshot(
         job_ids,
         action,
         stt_selections={
-            job_id: ("local", "mlx-community/whisper-large-v3-turbo") for job_id in job_ids
+            job_id: ("local", "mlx-community/cohere-transcribe-2.0-bf16") for job_id in job_ids
         },
         receipt=ANY,
     )
@@ -894,6 +895,56 @@ class TestBatchResponseShape:
 
 class TestBatchBackgroundExecution:
     """백그라운드 태스크 생성 및 파이프라인 메서드 호출 검증."""
+
+    def test_cancel_waits_for_batch_event_before_shutdown(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """워커에 넘긴 접수 기록은 취소 후 재시작해도 한 번만 남아야 한다."""
+        app = _make_test_app(tmp_path)
+        _make_meeting_dirs(tmp_path, "m1", has_merge=True)
+        entered = threading.Event()
+        release = threading.Event()
+
+        with TestClient(app) as client:
+            pipeline = _setup_pipeline_mock(app)
+            queue = app.state.job_queue.queue
+            record = queue.record_batch_event
+
+            def delayed_record(*args: Any) -> None:
+                entered.set()
+                assert release.wait(5)
+                record(*args)
+
+            async def cancel_batch() -> None:
+                task = next(
+                    t for t in app.state.running_tasks if t.get_name().startswith("batch-action-")
+                )
+                task.cancel()
+                await asyncio.sleep(0)
+                assert not task.done()
+                release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, timeout=5)
+
+            monkeypatch.setattr(queue, "record_batch_event", delayed_record)
+            try:
+                response = client.post(
+                    "/api/meetings/batch", json={"action": "summarize", "scope": "all"}
+                )
+                assert response.status_code == 200
+                assert entered.wait(5)
+                assert client.portal is not None
+                client.portal.call(cancel_batch)
+            finally:
+                release.set()
+            pipeline.run_llm_steps.assert_not_awaited()
+
+        assert not queue._all_conns
+        restarted = _make_test_app(tmp_path)
+        with TestClient(restarted):
+            reopened = restarted.state.job_queue.queue
+            receipt = reopened.get_batch_receipts(response.json()["request_id"])[0]
+            assert [event["status"] for event in receipt["events"]] == ["running"]
 
     def test_batch_creates_background_task(self, tmp_path: Path) -> None:
         """큐잉 성공 시 running_tasks 에 태스크가 등록되고 메서드가 호출된다."""

@@ -207,6 +207,7 @@ class RecordingResult:
     file_paths: dict[str, Path] | None = None  # 멀티트랙: {"system": Path, "mic": Path}
     is_multitrack: bool = False
     short_recording: bool = False
+    low_signal: bool = False
     gaps: list[dict[str, float]] = field(default_factory=list)
 
 
@@ -837,6 +838,7 @@ class AudioRecorder:
                         "meeting_id": meeting_id,
                         "device": device_name,
                         "is_multitrack": bool(self._processes),
+                        "capture_mode": self._capture_mode(),
                         "min_duration_seconds": self._min_duration,
                     },
                 )
@@ -1001,6 +1003,8 @@ class AudioRecorder:
                 return f"{label}: 정지 요청 전 종료 코드 {proc.returncode}"
         if self._split_level_meter:
             last_frame = max(self._capture_started_at, self._audio_levels_at)
+            if self._capture_meter_closed and self._first_frame_at is not None:
+                return "분리 녹음 입력 스트림 종료"
             if (
                 time.monotonic() - last_frame
                 > self._recording_config.capture_stall_timeout_seconds
@@ -1801,6 +1805,7 @@ class AudioRecorder:
                 "saved": bool(paths),
                 "discarded": not paths,
                 "short_recording": bool(result and result.short_recording),
+                "low_signal": bool(result and result.low_signal),
                 "reason": self._stop_reason,
                 "files": [path.name for path in paths],
                 "expected_files": expected_files,
@@ -1873,7 +1878,7 @@ class AudioRecorder:
             # 완료 콜백은 다음 녹음을 시작할 수 있다. stopped 이벤트를 먼저
             # 전달해야 새 recording_started 뒤에 이전 회의의 stopped 이벤트가
             # 도착해 UI가 새 녹음을 숨기는 역전이 생기지 않는다.
-            if not result.short_recording:
+            if not result.short_recording and not result.low_signal:
                 await self._fire_callbacks(result)
             return
 
@@ -2063,17 +2068,15 @@ class AudioRecorder:
             self._current_file.unlink()
             return None
 
-        # 무음 감지: RMS 에너지가 임계값 미만이면 무음 파일로 판정
-        if not short and not self._check_audio_energy(self._current_file):
-            self._stop_reason = "녹음에서 소리가 감지되지 않았습니다."
-            logger.warning(
-                f"무음 녹음 파일 파기: {self._current_file} "
-                f"(장치: {self._current_device.name if self._current_device else '알 수 없음'})"
+        # 전체 RMS만으로 짧은 발화의 부재를 증명할 수 없다. 감시 폴더 밖에 보존한다.
+        low_signal = not short and not await asyncio.to_thread(
+            self._check_audio_energy, self._current_file
+        )
+        if low_signal:
+            self._stop_reason = (
+                "소리가 감지되지 않거나 작아 원본을 보관했습니다. 자동 전사는 시작하지 않았습니다."
             )
-            self._current_file.unlink()
-            return None
-
-        dest_file = self._publish_recording(self._current_file, short=short)
+        dest_file = self._publish_recording(self._current_file, short=short or low_signal)
         if short:
             self._stop_reason = f"{self._min_duration:g}초 미만이어서 자동 전사하지 않습니다."
         logger.info(f"녹음 파일 이동: {self._current_file} → {dest_file}")
@@ -2086,6 +2089,7 @@ class AudioRecorder:
             ended_at=ended_at,
             file_size_bytes=file_size,
             short_recording=short,
+            low_signal=low_signal,
         )
 
     def _publish_recovered_recording(
@@ -2289,6 +2293,23 @@ class AudioRecorder:
             # 정지 중 발견한 캡처 실패의 알림과 파일 정리는 이미 정지 경로에서 끝났다.
             pass
 
+    def _capture_mode(self) -> str:
+        """설정의 선호 장치가 아닌 실제 열린 입력 경로를 반환한다."""
+        if self._split_level_meter:
+            return "zoom_split" if self._zoom_capture is not None else "split"
+        if self._processes:
+            if "system" in self._processes and "mic" in self._processes:
+                return "multi"
+            return "system" if "system" in self._processes else "mic"
+        device = self._current_device
+        if not device:
+            return "unknown"
+        if device.is_aggregate:
+            return "mixed"
+        if device.is_blackhole:
+            return "system"
+        return "unknown" if device.is_virtual else "mic"
+
     def _live_status(self) -> dict[str, Any]:
         levels = None if self._recovering else self._recent_audio_levels()
         return {
@@ -2298,6 +2319,8 @@ class AudioRecorder:
             "duration_seconds": round(self.current_duration, 1),
             "audio_levels": levels,
             "quiet_channel": self._channel_activity.quiet if levels else None,
+            "weak_channel": self._channel_activity.weak if levels else None,
+            "capture_mode": self._capture_mode(),
             "gaps": list(self._zoom_capture.gaps) if self._zoom_capture else [],
         }
 

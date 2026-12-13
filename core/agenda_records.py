@@ -385,6 +385,8 @@ def _restore_fact(
             raise ValueError("안건 근거 위치가 원문 범위를 벗어났습니다")
         return text[start:end].strip()
 
+    if speaker in {"화자 확인 필요", "UNKNOWN", "참석자 ?"}:
+        speaker = None
     owner = span(ref["owner"]) if ref["owner"] else speaker if ref["self_assigned"] else None
     return AgendaFact(
         ref["kind"],

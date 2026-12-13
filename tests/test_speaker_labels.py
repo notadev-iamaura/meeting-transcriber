@@ -157,7 +157,6 @@ async def test_search_prompt_references_and_api_share_map_without_rewriting_ids(
     engine = HybridSearchEngine(config, manager)
     monkeypatch.setattr(engine, "_embed_query", lambda *_: [0.0])
     monkeypatch.setattr(engine, "_get_chroma_collection", lambda: object())
-    monkeypatch.setattr(engine, "_get_fts_connection", lambda: None)
     raw = {
         "chunk_id": "chunk",
         "meeting_id": "meeting",

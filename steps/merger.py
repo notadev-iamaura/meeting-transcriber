@@ -17,12 +17,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from core.channel_attribution import REVIEW_SPEAKER, ChannelComparison
 from core.io_utils import read_text_no_follow
 from core.recording_channels import SELF_SPEAKER
+from core.stt_words import aligned_words
 from steps.diarizer import DiarizationResult, DiarizationSegment
 from steps.transcriber import TranscriptResult, TranscriptSegment
 
@@ -79,6 +81,7 @@ class MergedResult:
     num_speakers: int
     audio_path: str
     unknown_count: int = 0
+    echo_folds: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def total_duration(self) -> float:
@@ -90,7 +93,13 @@ class MergedResult:
     @property
     def speakers(self) -> list[str]:
         """감지된 화자 라벨 목록 (UNKNOWN 제외, 중복 제거, 정렬)."""
-        return sorted(set(u.speaker for u in self.utterances if u.speaker != UNKNOWN_SPEAKER))
+        return sorted(
+            {
+                u.speaker
+                for u in self.utterances
+                if u.speaker not in {UNKNOWN_SPEAKER, REVIEW_SPEAKER}
+            }
+        )
 
     def to_dict(self) -> dict[str, Any]:
         """딕셔너리로 변환한다 (JSON 직렬화/체크포인트 저장용).
@@ -103,6 +112,7 @@ class MergedResult:
             "num_speakers": self.num_speakers,
             "audio_path": self.audio_path,
             "unknown_count": self.unknown_count,
+            **({"echo_folds": self.echo_folds} if self.echo_folds else {}),
         }
 
     def save_checkpoint(self, output_path: Path) -> None:
@@ -139,6 +149,7 @@ class MergedResult:
             num_speakers=data.get("num_speakers", 0),
             audio_path=data.get("audio_path", ""),
             unknown_count=data.get("unknown_count", 0),
+            echo_folds=data.get("echo_folds", []),
         )
 
 
@@ -188,22 +199,27 @@ def _find_best_speaker(
     Returns:
         최대 겹침 화자 라벨. 매칭 실패 시 "UNKNOWN"
     """
+    return _speaker_at(transcript_seg.start, transcript_seg.end, diarization_segments)
+
+
+def _speaker_at(start: float, end: float, diarization_segments: list[DiarizationSegment]) -> str:
+    """정렬된 화자 구간에서 주어진 시간과 가장 오래 겹치는 화자를 찾는다."""
     best_speaker = UNKNOWN_SPEAKER
     max_overlap = 0.0
 
     for dia_seg in diarization_segments:
         # 빠른 스킵: 화자 세그먼트가 STT 세그먼트보다 뒤에 시작하면 탐색 종료 가능
         # (정렬된 상태에서 최적화)
-        if dia_seg.start > transcript_seg.end:
+        if dia_seg.start > end:
             break
 
         # 화자 세그먼트가 STT 세그먼트보다 먼저 끝나면 건너뜀
-        if dia_seg.end < transcript_seg.start:
+        if dia_seg.end < start:
             continue
 
         overlap = _calculate_overlap(
-            transcript_seg.start,
-            transcript_seg.end,
+            start,
+            end,
             dia_seg.start,
             dia_seg.end,
         )
@@ -213,6 +229,27 @@ def _find_best_speaker(
             best_speaker = dia_seg.speaker
 
     return best_speaker
+
+
+def _remote_word_speaker(start: float, end: float, candidates: list[DiarizationSegment]) -> str:
+    """상대 채널의 분절된 동일 화자 시간을 합치고 겹치는 구간을 중복 계산하지 않는다."""
+    totals: dict[str, float] = {}
+    ends: dict[str, float] = {}
+    for segment in candidates:
+        if segment.start >= end:
+            break
+        key = segment.speaker
+        left = max(segment.start, ends.get(key, start))
+        right = min(end, segment.end)
+        if right > left:
+            totals[key] = totals.get(key, 0) + right - left
+            ends[key] = right
+    ranked = sorted(totals, key=totals.__getitem__, reverse=True)
+    if not ranked or (
+        len(ranked) > 1 and totals[ranked[0]] - totals[ranked[1]] < 0.05 * (end - start)
+    ):
+        return UNKNOWN_SPEAKER
+    return ranked[0]
 
 
 class Merger:
@@ -282,6 +319,7 @@ class Merger:
         self,
         transcript: TranscriptResult,
         diarization: DiarizationResult,
+        echo_folds: list[dict[str, Any]] | None = None,
     ) -> list[MergedUtterance]:
         """전사 세그먼트와 화자 세그먼트를 병합한다.
 
@@ -307,9 +345,21 @@ class Merger:
 
         # STT 세그먼트를 시간순으로 정렬
         sorted_stt_segments = sorted(transcript.segments, key=lambda s: s.start)
+        check = None
+        windows = getattr(transcript, "echo_windows", None)
+        if separate_mic_track and isinstance(windows, list) and echo_folds is not None:
+            check = ChannelComparison(
+                [
+                    s
+                    for s in sorted_stt_segments
+                    if s.speaker != SELF_SPEAKER and s.text.strip() and s.end > s.start
+                ],
+                windows,
+            )
 
         utterances: list[MergedUtterance] = []
 
+        first = 0
         for stt_seg in sorted_stt_segments:
             # 빈 텍스트 세그먼트 방어: 텍스트가 없거나 공백만 있으면 건너뜀
             if not stt_seg.text or not stt_seg.text.strip():
@@ -328,9 +378,50 @@ class Merger:
                 continue
 
             if separate_mic_track and stt_seg.speaker == SELF_SPEAKER:
+                if check is not None and echo_folds is not None:
+                    for part in check.split(stt_seg):
+                        if part.decision == "fold":
+                            echo_folds.append(
+                                {"text": part.text, "start": part.start, "end": part.end}
+                            )
+                            continue
+                        label = REVIEW_SPEAKER if part.decision == "review" else SELF_SPEAKER
+                        utterances.append(MergedUtterance(part.text, label, part.start, part.end))
+                    continue
                 speaker = SELF_SPEAKER
             else:
-                speaker = _find_best_speaker(stt_seg, sorted_dia_segments)
+                while (
+                    first < len(sorted_dia_segments)
+                    and sorted_dia_segments[first].end <= stt_seg.start
+                ):
+                    first += 1
+                last = first
+                while (
+                    last < len(sorted_dia_segments)
+                    and sorted_dia_segments[last].start < stt_seg.end
+                ):
+                    last += 1
+                candidates = sorted_dia_segments[first:last]
+                words = aligned_words(stt_seg.text, getattr(stt_seg, "words", None))
+                if (
+                    words
+                    and stt_seg.start <= words[0]["start"]
+                    and words[-1]["end"] <= stt_seg.end
+                ):
+                    group: MergedUtterance | None = None
+                    assign = _remote_word_speaker if separate_mic_track else _speaker_at
+                    for word in words:
+                        speaker = assign(word["start"], word["end"], candidates)
+                        if group is None or group.speaker != speaker:
+                            group = MergedUtterance(
+                                word["word"].lstrip(), speaker, word["start"], word["end"]
+                            )
+                            utterances.append(group)
+                        else:
+                            group.text += word["word"]
+                            group.end = word["end"]
+                    continue
+                speaker = _find_best_speaker(stt_seg, candidates)
 
             utterances.append(
                 MergedUtterance(
@@ -341,7 +432,7 @@ class Merger:
                 )
             )
 
-        return utterances
+        return sorted(utterances, key=lambda utterance: utterance.start)
 
     async def merge(
         self,
@@ -375,7 +466,10 @@ class Merger:
 
         try:
             # 별도 스레드에서 병합 실행 (큰 데이터에서 이벤트 루프 블로킹 방지)
-            utterances = await asyncio.to_thread(self._merge_segments, transcript, diarization)
+            folds: list[dict[str, Any]] = []
+            utterances = await asyncio.to_thread(
+                self._merge_segments, transcript, diarization, folds
+            )
         except EmptySegmentsError:
             raise
         except Exception as e:
@@ -392,7 +486,9 @@ class Merger:
             )
 
         # 고유 화자 수 (UNKNOWN 제외)
-        unique_speakers = set(u.speaker for u in utterances if u.speaker != UNKNOWN_SPEAKER)
+        unique_speakers = set(
+            u.speaker for u in utterances if u.speaker not in {UNKNOWN_SPEAKER, REVIEW_SPEAKER}
+        )
         num_speakers = len(unique_speakers)
 
         result = MergedResult(
@@ -400,6 +496,7 @@ class Merger:
             num_speakers=num_speakers,
             audio_path=transcript.audio_path,
             unknown_count=unknown_count,
+            echo_folds=folds,
         )
 
         logger.info(

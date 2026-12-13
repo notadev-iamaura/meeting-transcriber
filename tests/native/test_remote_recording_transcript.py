@@ -19,6 +19,7 @@ from config import AppConfig, PathsConfig
 from core.model_manager import ModelLoadManager
 from core.pipeline import PipelineManager
 from core.recording_channels import RECORDING_TRACK_COMMENT, SELF_SPEAKER
+from core.stt_model_registry import get_manual_import_dir
 from steps.transcriber import TranscriptResult
 
 pytestmark = pytest.mark.native
@@ -38,6 +39,7 @@ def local_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[AppCon
     from huggingface_hub import try_to_load_from_cache
 
     config = AppConfig(paths=PathsConfig(base_dir=str(tmp_path.resolve())))
+    config.stt.model_name = "mlx-community/whisper-large-v3-turbo"
     weights = try_to_load_from_cache(config.stt.model_name, "weights.safetensors")
     if not isinstance(weights, str) or not Path(weights).is_file():
         pytest.skip("로컬 Whisper 모델 캐시가 필요합니다.")
@@ -75,6 +77,69 @@ def _synthesize(spoken: Path, script: str) -> np.ndarray:
     samples = np.frombuffer(pcm, dtype="<i2")
     assert len(samples), "한국어 음성 합성 결과가 비어 있습니다."
     return samples
+
+
+@pytest.mark.parametrize("model_id", ["cohere-transcribe-2-bf16", "large-v3-turbo"])
+@pytest.mark.asyncio
+async def test_cached_models_keep_words_across_speaker_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model_id: str
+) -> None:
+    """실제 로컬 가중치와 시각을 아는 합성 발화로 단어별 배정 및 체크포인트를 검사한다."""
+    from core.preflight import run_preflight
+    from core.stt_model_registry import get_by_id
+    from core.stt_model_status import ModelStatus, get_model_status
+    from steps.diarizer import DiarizationResult, DiarizationSegment
+    from steps.merger import Merger
+    from steps.transcriber import Transcriber
+
+    if platform.system() != "Darwin" or platform.machine() != "arm64":
+        pytest.skip("Apple Silicon 전용 검증")
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    # 공용 단위 테스트가 격리한 경로 대신, 이 읽기 전용 실기기 테스트에서만 설치본을 조회한다.
+    monkeypatch.setattr("core.stt_model_status.get_manual_import_dir", get_manual_import_dir)
+    spec = get_by_id(model_id)
+    assert spec is not None
+    if get_model_status(spec) != ModelStatus.READY or not run_preflight().can_use_mlx:
+        pytest.skip("설치된 로컬 모델과 Metal이 필요합니다.")
+    if not re.search(
+        r"^Yuna\s+ko_KR\b", subprocess.check_output(["say", "-v", "?"], text=True), re.M
+    ):
+        pytest.skip("설치된 한국어 Yuna 음성이 필요합니다.")
+
+    rate = 16000
+    samples = np.zeros(34 * rate, dtype=np.int16)
+    for second, script in [
+        (1, "다음 주 일정을 먼저 확인하겠습니다."),
+        (16, "올해 예산은 내일 결정합니다."),
+    ]:
+        pcm = _synthesize(tmp_path / f"voice-{second}.aiff", script)
+        start = second * rate
+        samples[start : start + len(pcm)] = pcm
+    audio = tmp_path / "meeting.wav"
+    sf.write(audio, samples, rate)
+    config = AppConfig()
+    config.stt.model_name = spec.model_path
+    manager = ModelLoadManager()
+    result = await Transcriber(config, manager).transcribe(audio)
+    assert manager.current_model_name is None
+    assert result.model == spec.model_path and any(s.words for s in result.segments)
+    checkpoint = tmp_path / "transcribe.json"
+    result.save_checkpoint(checkpoint)
+    restored = TranscriptResult.from_checkpoint(checkpoint)
+    assert restored == result
+    dia = DiarizationResult(
+        [DiarizationSegment("A", 0, 14), DiarizationSegment("B", 14, 34)], 2, str(audio)
+    )
+    merged = await Merger().merge(restored, dia)
+    text_by_speaker = {
+        speaker: " ".join(u.text for u in merged.utterances if u.speaker == speaker)
+        for speaker in merged.speakers
+    }
+    assert "일정" in text_by_speaker["A"] and "예산" in text_by_speaker["B"]
+    assert merged.unknown_count == 0
+    assert "".join("".join(u.text.split()) for u in merged.utterances) == "".join(
+        "".join(s.text.split()) for s in restored.segments
+    )
 
 
 def _write_tracks(path: Path, microphone: np.ndarray, remote: np.ndarray) -> None:

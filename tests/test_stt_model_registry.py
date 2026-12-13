@@ -14,6 +14,7 @@ class TestSTTModelRegistry:
         from core.stt_model_registry import STT_MODELS
 
         ids = {m.id for m in STT_MODELS}
+        assert "cohere-transcribe-2-bf16" in ids
         assert "large-v3-turbo" in ids
         assert "komixv2" in ids
         assert "seastar-medium-4bit" in ids
@@ -26,15 +27,15 @@ class TestSTTModelRegistry:
 
         defaults = [m for m in STT_MODELS if m.is_default]
         assert len(defaults) == 1
-        assert defaults[0].id == "large-v3-turbo"
-        assert get_default().id == "large-v3-turbo"
+        assert defaults[0].id == "cohere-transcribe-2-bf16"
+        assert get_default().id == "cohere-transcribe-2-bf16"
 
     def test_추천_모델이_정확히_하나여야_한다(self):
         from core.stt_model_registry import STT_MODELS
 
         recommended = [m for m in STT_MODELS if m.is_recommended]
         assert len(recommended) == 1
-        assert recommended[0].id == "large-v3-turbo"
+        assert recommended[0].id == "cohere-transcribe-2-bf16"
 
     def test_label에_별표_추천_텍스트가_없어야_한다(self):
         """회귀 방지: ⭐ 추천 배지는 프론트엔드 전용 — registry label에 포함되면 시각 중복 발생."""

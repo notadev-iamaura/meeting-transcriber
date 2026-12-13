@@ -49,6 +49,7 @@ from core.perf_stats import PerfStats
 from core.pipeline import InvalidInputError, PipelineManager, PipelineStep
 from core.quarantine import restore_from_quarantine
 from core.stage_work_queue import StageWorkQueue, StageWorkSpec
+from core.stt_model_registry import local_stt_engine
 
 logger = logging.getLogger(__name__)
 
@@ -741,7 +742,7 @@ class JobProcessor:
             config.llm.mlx_model_name if config.llm.backend == "mlx" else config.llm.model_name
         )
         phases = (
-            ("transcribe", PipelineStep.TRANSCRIBE, "whisper"),
+            ("transcribe", PipelineStep.TRANSCRIBE, local_stt_engine(jobs[0].stt_model)),
             ("merge", PipelineStep.MERGE, None),
             ("summarize", PipelineStep.SUMMARIZE, "exaone"),
             ("embed", None, None),

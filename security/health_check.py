@@ -94,6 +94,7 @@ _MIN_DISK_FREE_GB = 2.0
 # 필수 Python 패키지 목록 (import 이름, 표시 이름)
 _REQUIRED_PACKAGES: list[tuple[str, str]] = [
     ("mlx_whisper", "mlx-whisper"),
+    ("mlx_audio", "mlx-audio"),
     ("pyannote.audio", "pyannote-audio"),
     ("chromadb", "chromadb"),
     ("fastapi", "fastapi"),

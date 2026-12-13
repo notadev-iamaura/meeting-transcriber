@@ -256,6 +256,7 @@
                 '    <button class="search-bar-clear" id="viewerSearchClear">초기화</button>',
                 '  </div>',
 
+                '  <details class="mic-folds" id="viewerMicFolds" hidden><summary></summary><ol></ol></details>',
                 '  <div class="mic-echo-review" id="viewerMicEchoReview" hidden>',
                 '    <span>상대 발화와 시각·내용이 겹치는 내 마이크 발화</span>',
                 '    <button type="button" class="viewer-action-btn" id="viewerMicEchoToggle" aria-controls="viewerTimeline"></button>',
@@ -353,6 +354,7 @@
                 tabNav: document.getElementById("viewerTabNav"),
                 timeline: document.getElementById("viewerTimeline"),
                 micEchoReview: document.getElementById("viewerMicEchoReview"),
+                micFolds: document.getElementById("viewerMicFolds"),
                 micEchoToggle: document.getElementById("viewerMicEchoToggle"),
                 transcriptLoading: document.getElementById("viewerTranscriptLoading"),
                 transcriptEmpty: document.getElementById("viewerTranscriptEmpty"),
@@ -1793,6 +1795,34 @@
             highlights[self._currentMatchIndex].scrollIntoView({ behavior: "smooth", block: "center" });
             App.safeText(els.searchInfo,
                 (self._currentMatchIndex + 1) + " / " + highlights.length + "건 일치");
+        };
+
+        ViewerView.prototype._renderMicFolds = function (folds) {
+            var self = this;
+            var panel = self._els.micFolds;
+            if (!panel) return;
+            var list = panel.querySelector("ol");
+            if (self._playingInterval && list.contains(self._playingInterval.btn)) self._stopUtterancePlayback();
+            list.replaceChildren();
+            panel.hidden = !folds.length;
+            panel.querySelector("summary").textContent = "상대 발언과 겹쳐 접은 마이크 구간 " + folds.length + "개 확인";
+            folds.forEach(function (part) {
+                var item = document.createElement("li");
+                item.textContent = App.formatTime(part.start) + "  " + part.text + " ";
+                if (self._splitPlayback && (!self._lastMeetingData || !self._lastMeetingData.audio_expired_at)) {
+                    ["mic", "system"].forEach(function (track) {
+                        var button = document.createElement("button");
+                        button.type = "button";
+                        button.className = "viewer-action-btn";
+                        button.textContent = track === "mic" ? "내 마이크 듣기" : "상대 음성 듣기";
+                        button.addEventListener("click", function () {
+                            self._toggleInterval(Math.max(0, part.start - 0.5), part.end + 0.5, item, button, track);
+                        });
+                        item.appendChild(button);
+                    });
+                }
+                list.appendChild(item);
+            });
         };
 
         ViewerView.prototype._syncMicEchoVisibility = function () {
@@ -3731,7 +3761,7 @@
             var candidates = data.mic_echo_candidates || {};
             var numberDisagreements = data.mic_echo_number_disagreements || {};
             var signature = self._buildTranscriptSignature(stage, readonly, utterances)
-                + JSON.stringify([candidates, numberDisagreements]);
+                + JSON.stringify([candidates, numberDisagreements, data.echo_folds]);
             var speakerSignature = JSON.stringify([
                 data.self_speaker_revision, data.self_speaker_id, data.self_speaker_source, data.can_set_self_speaker
             ]);
@@ -3747,6 +3777,7 @@
 
             self._transcriptSourceStage = stage;
             self._micEchoCandidates = candidates;
+            self._renderMicFolds(data.echo_folds || []);
             self._micEchoNumberDisagreements = numberDisagreements;
             self._transcriptReadonly = readonly;
             self._transcriptSignature = signature;

@@ -782,7 +782,7 @@ async def test_gpu_cache_cleanup_enabled_by_default(
     """비활성화 플래그가 없으면 기본적으로 Metal 캐시 정리를 수행한다."""
     monkeypatch.delenv("MT_DISABLE_GPU_CACHE_CLEANUP", raising=False)
     clear_cache = MagicMock()
-    mx_module = SimpleNamespace(metal=SimpleNamespace(clear_cache=clear_cache))
+    mx_module = SimpleNamespace(clear_cache=clear_cache, metal=MagicMock())
     preflight_runner = MagicMock(return_value=SimpleNamespace(can_use_mlx=True))
     mx_importer = MagicMock(return_value=mx_module)
     manager = _make_manager(
@@ -796,6 +796,7 @@ async def test_gpu_cache_cleanup_enabled_by_default(
     preflight_runner.assert_called_once()
     mx_importer.assert_called_once()
     clear_cache.assert_called_once()
+    mx_module.metal.clear_cache.assert_not_called()
 
 
 async def test_gpu_cache_cleanup_import_boundary_is_mockable(config_file: Any) -> None:

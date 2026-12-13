@@ -36,7 +36,7 @@ Recap started from a Korean-heavy meeting workflow, but the broader problem is l
 
 ## Features
 
-- **Recording and transcription**: local mlx-whisper by default, with optional OpenAI `gpt-4o-transcribe-diarize`.
+- **Recording and transcription**: local Cohere Transcribe 2 BF16 by default on Apple Silicon. Whisper large-v3-turbo remains available under Settings → Local speech recognition. Both engines use word timestamps to split speaker turns. Older transcripts keep their segment-level alignment. External processing requires explicit consent for OpenAI `gpt-4o-transcribe-diarize`.
 - **Transcription model management**: choose the default processing location and manage local STT models from the web UI.
 - **One-off model choice per recording**: keep the global default local while choosing local or OpenAI when starting transcription for one recorded meeting. OpenAI requires fresh upload consent for that file and does not change the default.
 - **Per-meeting alternate transcription**: for a completed meeting, create an isolated local-vs-OpenAI comparison without replacing the current transcript.

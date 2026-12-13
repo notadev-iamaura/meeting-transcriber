@@ -15,7 +15,7 @@ from config import AppConfig
 from core.coreaudio_helper import get_aggregate_device_names
 from core.huggingface_credentials import inspect_huggingface_cli_token_cache
 from core.runtime_safety import missing_pyannote_cache_files, pyannote_cache_complete
-from core.stt_model_registry import STT_MODELS
+from core.stt_model_registry import STT_MODELS, get_default, local_stt_engine
 from core.stt_model_status import (
     ModelStatus,
     get_effective_model_path,
@@ -864,6 +864,8 @@ def _is_local_stt_model_ready(path: Path) -> bool:
     """로컬 STT 모델 디렉토리의 최소 파일 구성을 확인한다."""
     if not path.is_dir():
         return False
+    if local_stt_engine(str(path)) == "cohere":
+        return all((path / name).is_file() for name in get_default().required_files)
     if not (path / "config.json").is_file():
         return False
     try:

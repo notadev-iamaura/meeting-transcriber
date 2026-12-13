@@ -162,7 +162,6 @@ async def test_partial_search_failure_keeps_good_results_and_reports_source(
     with (
         patch.object(engine, "_embed_query", return_value=[1.0]),
         patch.object(engine, "_get_chroma_collection", return_value=None),
-        patch.object(engine, "_get_fts_connection", return_value=None),
         patch("search.hybrid_search._search_vector", side_effect=SearchError("벡터 검색 실패")),
         patch("search.hybrid_search._search_fts", return_value=[row]),
     ):

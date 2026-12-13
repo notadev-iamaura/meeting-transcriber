@@ -356,7 +356,13 @@ def verified_mic_caption_edges(candidates: Any, rows: Any, segments: Any) -> lis
 
 def _mic_rows(source: dict[str, Any]) -> list[dict[str, Any]]:
     """마이크로 인식된 기존 발화만 골라낸다."""
-    return [row for row in source.get("utterances", []) if row.get("speaker") == SELF_SPEAKER]
+    rows = [
+        row
+        for row in source.get("utterances", [])
+        if row.get("speaker") in {SELF_SPEAKER, "화자 확인 필요"}
+    ]
+    # 중복으로 접은 시간도 처리된 마이크 구간에 속한다. 재시도 시 다시 넣지 않는다.
+    return sorted(rows + source.get("echo_folds", []), key=lambda row: row["start"])
 
 
 def _review_full_retry_segments(
@@ -459,7 +465,9 @@ def _with_mic_rows(
         replacement["failed_indices"] = [remap[index] for index in source["failed_indices"]]
     replacement.update(
         utterances=rows,
-        num_speakers=len({u["speaker"] for u in rows if u["speaker"] != "UNKNOWN"}),
+        num_speakers=len(
+            {u["speaker"] for u in rows if u["speaker"] not in {"UNKNOWN", "화자 확인 필요"}}
+        ),
         meeting_date=meeting_date(config, meeting_id, source),
         search_revision=attempt,
         mic_retry_id=attempt,
@@ -715,6 +723,7 @@ async def recheck_legacy_mic_gaps(
         else settings.speech_floor_dbfs
     )
     with TemporaryDirectory(prefix=".recap-mic-retry-", dir=cp) as folder:
+        gain_guard: list[tuple[float, float]] = []
         tracks = await finish_started_write(
             asyncio.to_thread(
                 extract_recording_tracks,
@@ -723,11 +732,18 @@ async def recheck_legacy_mic_gaps(
                 (MIC_CHANNEL,),
                 identity,
                 echo_settings=settings,
+                gain_guard=gain_guard,
             )
         )
         track = (
             await finish_started_write(
-                asyncio.to_thread(prepare_recording_track, tracks[MIC_CHANNEL], settings, minimum)
+                asyncio.to_thread(
+                    prepare_recording_track,
+                    tracks[MIC_CHANNEL],
+                    settings,
+                    minimum,
+                    **({"gain_guard": gain_guard} if gain_guard else {}),
+                )
             )
             if MIC_CHANNEL in tracks
             else None
@@ -928,6 +944,7 @@ async def retry_mic_track(
             # 강제 종료로 임시 채널이 남더라도 회의 소유와 45일 보관 기한을 판별할 수 있다.
             ensure_directory_no_follow(cp)
             with TemporaryDirectory(prefix=".recap-mic-retry-", dir=cp) as directory:
+                gain_guard: list[tuple[float, float]] = []
                 tracks = await asyncio.to_thread(
                     extract_recording_tracks,
                     audio_path,
@@ -935,6 +952,7 @@ async def retry_mic_track(
                     (MIC_CHANNEL,),
                     identity,
                     echo_settings=settings,
+                    gain_guard=gain_guard,
                 )
                 if MIC_CHANNEL not in tracks:
                     raise EmptyTranscriptError("마이크 트랙에서 전사할 음성을 찾지 못했습니다.")
@@ -944,7 +962,11 @@ async def retry_mic_track(
                     else settings.speech_floor_dbfs
                 )
                 track = await asyncio.to_thread(
-                    prepare_recording_track, tracks[MIC_CHANNEL], settings, minimum
+                    prepare_recording_track,
+                    tracks[MIC_CHANNEL],
+                    settings,
+                    minimum,
+                    **({"gain_guard": gain_guard} if gain_guard else {}),
                 )
                 if track is None:
                     raise EmptyTranscriptError(

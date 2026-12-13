@@ -48,7 +48,7 @@ class TestConfigYamlParsing:
         config_path = Path(__file__).parent.parent / "config.yaml"
         config = load_config(config_path)
 
-        assert config.stt.model_name == "mlx-community/whisper-large-v3-turbo"
+        assert config.stt.model_name == "mlx-community/cohere-transcribe-2.0-bf16"
         assert config.stt.language == "ko"
         assert config.stt.word_timestamps is True
         assert config.stt.condition_on_previous_text is False
@@ -208,7 +208,7 @@ class TestConfigYamlParsing:
         assert config.stt.beam_size == 3
         assert config.server.port == 9999
         # 명시하지 않은 값은 기본값 유지
-        assert config.stt.model_name == "mlx-community/whisper-large-v3-turbo"
+        assert config.stt.model_name == "mlx-community/cohere-transcribe-2.0-bf16"
         assert config.llm.temperature == 0.0
 
 
@@ -221,7 +221,7 @@ class TestDefaultValues:
         config = load_config(nonexistent)
 
         assert config.paths.base_dir == "~/.meeting-transcriber"
-        assert config.stt.model_name == "mlx-community/whisper-large-v3-turbo"
+        assert config.stt.model_name == "mlx-community/cohere-transcribe-2.0-bf16"
         assert config.stt.batch_size == 12
         assert config.stt.word_timestamps is True
         assert config.stt.condition_on_previous_text is False

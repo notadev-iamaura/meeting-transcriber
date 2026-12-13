@@ -10,7 +10,7 @@
 Recap은 Apple Silicon Mac에서 회의 녹음 → 전사 → 화자 분리 → AI 교정·요약 → 검색·채팅 → Decision Wiki 정리 흐름을 기본적으로 로컬에서 처리하는 프로젝트입니다.
 회의가 끝난 뒤 사라지는 대화를 결정사항, 액션아이템, 원문 timestamp 근거와 함께 다시 찾을 수 있게 만드는 것이 목표입니다.
 
-기본 전사 모델은 로컬 `whisper-large-v3-turbo`이며 외부 전송은 없습니다. 설정에서 OpenAI를 기본값으로 선택하고 한 번 동의하면 로컬로 되돌리기 전까지 이후 새 전사 음성이 OpenAI로 전송됩니다. 회의별 비교는 실행할 때마다 별도 동의를 요구합니다. 교정·요약·검색·채팅은 계속 로컬에서 실행됩니다.
+기본 전사 모델은 로컬 **Cohere Transcribe 2 BF16**이며 외부 전송은 없습니다. 설정에서 OpenAI를 기본값으로 선택하고 한 번 동의하면 로컬로 되돌리기 전까지 이후 새 전사 음성이 OpenAI로 전송됩니다. 회의별 비교는 실행할 때마다 별도 동의를 요구합니다. 교정·요약·검색·채팅은 계속 로컬에서 실행됩니다.
 
 > **⚠️ Apple Silicon Mac 전용** — 이 프로젝트는 MLX 프레임워크를 사용하며, Apple Silicon(M1/M2/M3/M4) Mac에서만 동작합니다.
 > Intel Mac, Linux, Windows에서는 MLX 기반 STT가 지원되지 않습니다.
@@ -48,7 +48,7 @@ Wiki 정리가 진행 중이면 별도로 표시하고, Wiki 실패는 기존 �
 
 ## 주요 기능
 
-- **음성 → 텍스트 변환**: 기본은 mlx-whisper 기반 로컬 한국어 STT, 선택적으로 OpenAI `gpt-4o-transcribe-diarize`
+- **음성 → 텍스트 변환**: Cohere Transcribe 2 BF16 기본, 로컬 Whisper 및 동의 기반 OpenAI `gpt-4o-transcribe-diarize`
 - **전사 모델 선택기**: 웹 UI에서 기본 처리 위치와 로컬 음성 인식 모델을 관리
 - **회의별 다른 모델 전사**: 기존 회의록을 보존한 채 로컬/OpenAI 결과를 비파괴 A/B 작업으로 생성
 - **화자 분리**: Senko CoreML 기본, community-1 (pyannote CPU) / speakrs CoreML 선택 가능
@@ -57,6 +57,7 @@ Wiki 정리가 진행 중이면 별도로 표시하고, Wiki 실패는 기존 �
 - **하이브리드 검색**: 전사문은 ChromaDB + SQLite FTS5 RAG로, Wiki는 BM25/FTS5 + e5-small 벡터 검색으로 탐색
 - **AI 채팅**: 회의 원문과 Wiki 지식을 기반으로 질의응답
 - **Zoom 자동 녹음**: macOS 14.2 이상에서 Zoom 데스크톱의 상대 음성과 MacBook 내장 마이크를 WAV의 별도 채널에 저장합니다. 첫 녹음 때 macOS 권한을 허용합니다.
+- **겹말 확인**　두 채널의 단어와 시각, 파형이 일치하는 마이크 구절은 접어 둡니다. 전사문에서 펼쳐 원문과 양쪽 소리를 확인할 수 있습니다. [입력 방식과 녹음 보관 안내](docs/AGGREGATE_DEVICE_SETUP.md#녹음-중과-전사-후-확인하기)
 - **BlackHole 지원**: 시스템 오디오 캡처 (BlackHole 설치 시 자동 전환, 미설치 시 마이크 사용)
 - **macOS 메뉴바 앱**: rumps 기반 메뉴바 상주, 녹음 상태 실시간 표시
 - **웹 UI**: macOS 네이티브 스타일 SPA (회의 목록 + 뷰어 + 검색 + Wiki + AI 채팅 + 준비 상태 + 설정)
@@ -351,7 +352,7 @@ huggingface_hub.utils._errors.LocalEntryNotFoundError: ...
 ConnectionError: HTTPSConnectionPool(host='huggingface.co', port=443) ...
 ```
 
-### 1. STT 모델 (whisper-large-v3-turbo / komixv2 / seastar / ghost613)
+### 1. STT 모델 (Cohere Transcribe 2 BF16 / Whisper Turbo / komixv2 / seastar / ghost613)
 
 앱 안에 수동 다운로드 도우미가 내장되어 있습니다.
 
@@ -359,7 +360,7 @@ ConnectionError: HTTPSConnectionPool(host='huggingface.co', port=443) ...
 
 1. `http://127.0.0.1:8765/app/settings` → "음성 인식 모델 (STT)" 섹션
 2. 받고 싶은 모델 카드의 **"▸ 브라우저로 직접 받기"** 펼침
-3. 표시된 HuggingFace 직접 URL (`config.json`, `weights.safetensors` 등) 을 일반 브라우저로 열어 다운로드
+3. 카드에 표시된 파일을 모두 다운로드합니다. Cohere는 `config.json`, `model.safetensors`, `tokenizer.json`, `processor_config.json` 네 개가 필요합니다.
 4. 같은 폴더(예: `~/Downloads/whisper-turbo`)에 저장한 후, 카드의 **"가져오기"** 버튼 클릭 → 폴더 경로 입력
 5. 자동 검증 후 `~/.meeting-transcriber/stt_models/{id}-manual/` 에 배치되며 활성화 가능 상태로 전환
 
@@ -553,8 +554,9 @@ python main.py --no-menubar
 
 ### STT 모델 선택기 (음성 인식 모델)
 
-기본 STT 모델은 **`whisper-large-v3-turbo`** 입니다 (6 회의 벤치마크 1위, komixv2 대비 CER **−16%p**).
-설정 페이지의 "음성 인식 모델 (STT)" 섹션에서 한국어 fine-tune 모델 3종도 GUI로 다운로드/활성화할 수 있습니다.
+기본 STT 모델은 **Cohere Transcribe 2 BF16**입니다. Apple Silicon 기본 설치에 `mlx-audio==0.6.10`이 포함되며, 모델 파일은 약 4.34GB입니다. 설정 → 로컬 음성 인식 모델에서 **Whisper large-v3-turbo**와 기존 한국어 모델도 활성화할 수 있습니다. 이미 선택한 모델과 완료한 회의는 그대로 유지됩니다.
+
+Cohere와 Whisper 모두 단어별 시각을 저장합니다. 한 구간에서 화자가 바뀌면 단어별로 나누고 같은 화자의 연속 단어는 한 발화로 표시합니다. 단어 정보가 없는 기존 전사나 정렬이 불완전한 문장은 구간 전체로 화자를 배정합니다.
 
 설정의 **기본 전사 모델**에서 `이 Mac에서 처리` 또는 `OpenAI 서버에서 처리`를 선택할 수 있습니다. OpenAI를 선택하려면 같은 화면에서 API 키를 macOS Keychain에 등록하고 외부 업로드에 한 번 명시적으로 동의해야 합니다. 이 선택을 유지하는 동안 이후 새 전사는 OpenAI로 처리됩니다. 새 설치의 초기값은 로컬이며 자동 cloud fallback은 없습니다.
 `gpt-4o-transcribe-diarize`는 API의 `language` 힌트를 지원하지 않아 언어를 자동 감지하며, 설정의 전사 언어 값은 로컬 STT 경로에 적용됩니다.
@@ -565,7 +567,8 @@ python main.py --no-menubar
 
 | 모델 | 베이스 | Zeroth CER | 회의 음성 | RAM | 디스크 | HuggingFace |
 |------|--------|-----------|----------|-----|--------|-------------|
-| **whisper-large-v3-turbo** ⭐ (기본) | Large-v3 Turbo | — | **회의 벤치 1위** | ~2GB | ~1.6GB | [`mlx-community/whisper-large-v3-turbo`](https://huggingface.co/mlx-community/whisper-large-v3-turbo) |
+| **Cohere Transcribe 2 BF16** (기본) | 2.15B BF16 | — | 검수 단어 화자 일치 94.1% | MLX 최대 4.38GiB | 4.34GB | [MLX 가중치](https://huggingface.co/mlx-community/cohere-transcribe-2.0-bf16) |
+| **whisper-large-v3-turbo** | Large-v3 Turbo | — | 기존 Whisper 비교 1위 | ~2GB | ~1.6GB | [`mlx-community/whisper-large-v3-turbo`](https://huggingface.co/mlx-community/whisper-large-v3-turbo) |
 | **komixv2** | Medium fp16 | 11.88% | 환각 최소, 가독성 양호 | 1.88GB | 1.5GB | [`youngouk/whisper-medium-komixv2-mlx`](https://huggingface.co/youngouk/whisper-medium-komixv2-mlx) |
 | **seastar (4bit)** | Medium + Zeroth | **1.25%** | 무음 환각 위험 | 1.26GB | 420MB | [`youngouk/seastar-medium-ko-4bit-mlx`](https://huggingface.co/youngouk/seastar-medium-ko-4bit-mlx) |
 | **ghost613 (4bit)** | Large-v3-turbo + Zeroth | 1.60% | 대량 환각 (실사용 부적합) | 1.31GB | 442MB | [`youngouk/ghost613-turbo-korean-4bit-mlx`](https://huggingface.co/youngouk/ghost613-turbo-korean-4bit-mlx) |
@@ -575,13 +578,12 @@ python main.py --no-menubar
 > - 회의 음성 평가: 6 회의 A/B 테스트 (`docs/BENCHMARK.md §1`) — 잡음·에코·원거리 마이크 포함
 >
 > Zeroth 점수만으로 4bit 모델을 채택하면 실제 회의에서 무음 구간 환각("ohn ohn", "네 네 네")이
-> 빈번해 가독성이 떨어집니다. 따라서 회의 환경 안정성이 입증된 **`whisper-large-v3-turbo`** 가
-> 기본값입니다. 모든 모델은 사전 양자화된 형태로 HuggingFace 에 배포되어 다운로드 1회로 끝납니다.
+> 빈번해 가독성이 떨어집니다. Cohere와 Whisper의 [한국어 및 화자 배정 비교](docs/BENCHMARK.md#2026-12-11-cohere-transcribe-2-재평가)는 별도로 확인할 수 있습니다.
 
 **사용법:**
 
 1. 설정 페이지 (`/app/settings`) → "음성 인식 모델 (STT)" 섹션으로 스크롤
-2. 원하는 모델의 `[다운로드]` 버튼 클릭 (HuggingFace 에서 사전 양자화된 모델을 직접 다운로드)
+2. 원하는 모델의 `[다운로드]` 버튼 클릭 (Hugging Face에서 MLX 모델 파일 다운로드)
 3. 다운로드 완료 후 `[활성화]` 클릭 → config.yaml 자동 갱신
 4. 다음 전사부터 새 모델 적용 (재시작 불필요)
 
@@ -593,13 +595,16 @@ python main.py --no-menubar
 # 또는 config.yaml 에서 직접 변경 (HuggingFace repo ID 사용)
 stt:
   provider: "local"                                  # 기본. "openai"는 명시적 외부 전송
-  model_name: "mlx-community/whisper-large-v3-turbo"   # 기본값
+  model_name: "mlx-community/cohere-transcribe-2.0-bf16"  # 기본값
+  # model_name: "mlx-community/whisper-large-v3-turbo"
   openai_model: "gpt-4o-transcribe-diarize"          # 화자/시간 세그먼트 지원
   # model_name: "youngouk/seastar-medium-ko-4bit-mlx" # 다른 모델로 변경 시
 # 수동으로 가져온 경우에는 로컬 경로 사용 (예: ~/.meeting-transcriber/stt_models/seastar-medium-4bit-manual)
 ```
 
-### 전사 파이프라인 (M4 16GB 기준 성능)
+### 이전 Whisper 파이프라인 성능 (M4 16GB)
+
+Cohere 실측 장비는 M4 24GB입니다. 아래 16GB 시간은 Whisper를 선택했을 때의 기존 측정값입니다.
 
 | 단계 | 설명 | 소요 시간 (1시간 회의) |
 |------|------|---------------------|
@@ -851,7 +856,7 @@ bash scripts/setup_launchagent.sh
 |------|------|--------|
 | `paths.base_dir` | 데이터 디렉토리 | `~/.meeting-transcriber` |
 | `stt.provider` | 기본 전사 처리 위치 (`local` 또는 명시적 `openai`) | `local` |
-| `stt.model_name` | 로컬 Whisper 모델 (HuggingFace ID 또는 로컬 경로) | `mlx-community/whisper-large-v3-turbo` |
+| `stt.model_name` | 로컬 STT 모델 (Hugging Face ID 또는 로컬 경로) | `mlx-community/cohere-transcribe-2.0-bf16` |
 | `stt.openai_model` | 외부 전사 선택 시 사용하는 화자분리 모델 | `gpt-4o-transcribe-diarize` |
 | `diarization.engine` | 화자분리 엔진: `senko` / `community-1` / `speakrs` | `senko` |
 | `diarization.speakrs_binary` | speakrs sidecar 실행 파일 (PATH 또는 절대 경로) | `recap-speakrs` |
@@ -951,7 +956,7 @@ DB/quarantine 변경은 순차 처리합니다. 감사 중에도 `/api/health`�
 ## 로컬 일괄 처리 시험 옵션
 
 `config.yaml`의 `pipeline.bulk_stage_batching: true`를 켜면 같은 로컬 STT 모델의
-전체 처리 대기 회의 두 건을 전사부터 묶어서 처리합니다. Whisper와 LLM을 묶음 안에서
+전체 처리 대기 회의 두 건을 전사부터 묶어서 처리합니다. 같은 로컬 전사 모델과 LLM을 묶음 안에서
 재사용하고, 저장한 단계 다음부터 재개합니다. 한 번에 하나의 대형 모델만 사용하며
 기존 2건 후 쿨다운을 유지합니다. 기본값은 `false`입니다.
 
@@ -980,7 +985,7 @@ meeting-transcriber/
 │   └── chipset_detector.py  # Apple Silicon 칩셋 감지
 ├── steps/                   # 파이프라인 단계
 │   ├── audio_converter.py   # 오디오 → WAV 변환
-│   ├── transcriber.py       # STT (mlx-whisper)
+│   ├── transcriber.py       # 로컬 STT (Cohere / Whisper)
 │   ├── openai_transcriber.py # 명시적 선택 시 OpenAI 화자분리 전사
 │   ├── vad_detector.py      # 음성 구간 감지 (Silero VAD v5)
 │   ├── hallucination_filter.py  # 환각 필터링 (4중 기준)
@@ -1036,7 +1041,7 @@ meeting-transcriber/
 
 | 영역 | 기술 |
 |------|------|
-| STT | [mlx-whisper](https://github.com/ml-explore/mlx-examples) `whisper-large-v3-turbo` (기본·로컬), 선택적 OpenAI `gpt-4o-transcribe-diarize` |
+| STT | Cohere Transcribe 2 BF16 (기본·로컬), 로컬 Whisper 또는 동의 기반 OpenAI `gpt-4o-transcribe-diarize` |
 | 화자 분리 | [pyannote-audio](https://github.com/pyannote/pyannote-audio) 3.1 (CPU) |
 | LLM | [Gemma 4](https://ai.google.dev/gemma) E4B (기본) 또는 [EXAONE 3.5](https://huggingface.co/LGAI-EXAONE) 7.8B / Gemma 4 E2B via [MLX](https://github.com/ml-explore/mlx-examples) |
 | 임베딩 | [multilingual-e5-small](https://huggingface.co/intfloat/multilingual-e5-small) (MPS) |
@@ -1074,7 +1079,7 @@ meeting-transcriber/
 오디오 입력 (.wav/.m4a/.mp3)
   → [1] 오디오 변환 (ffmpeg → 16kHz mono WAV)
   → [2] STT 전사
-        ├─ 로컬: 필요 시 VAD → mlx-whisper → 환각 필터/텍스트 후처리
+        ├─ 로컬: 필요 시 VAD → Cohere 또는 Whisper → 환각 필터/텍스트 후처리
         └─ OpenAI: 명시적 동의 후 diarized transcription
   → [3] 화자 분리 (OpenAI 단일 청크의 화자 구간 재사용 / 그 외 pyannote community-1, CPU)
   → [4] 세그먼트 병합 (STT + 화자 시간 매칭)
@@ -1098,7 +1103,7 @@ meeting-transcriber/
 
 | 처리 단계 | 설명 |
 |-----------|------|
-| 한국어 STT 모델 | `whisper-large-v3-turbo` (기본) — 6 회의 벤치마크 1위 (`docs/BENCHMARK.md §1`). komixv2 대비 CER −16%p. 한국어 fine-tune 모델은 GUI 에서 선택 가능 |
+| 한국어 STT 모델 | Cohere Transcribe 2 BF16 (기본). Whisper Turbo 및 한국어 fine-tune 모델은 설정에서 선택 가능 |
 | 환각 필터링 | 4단 (`avg_logprob`, `no_speech_prob`, 세그먼트 내부 반복, 크로스 세그먼트 반복) |
 | 텍스트 정규화 | NFC 유니코드 정규화, 공백/줄바꿈 정리 |
 | 숫자 정규화 | 한국어 숫자 표현 통일 |
@@ -1115,7 +1120,7 @@ meeting-transcriber/
 
 | 영역 | 기본값 | 관찰 |
 |------|--------|------|
-| STT 모델 | `whisper-large-v3-turbo` | 6개 실제 회의 비교에서 komixv2보다 안정적 (§1.1) |
+| STT 모델 | Cohere Transcribe 2 BF16 | 한국어 FLEURS 오류율과 실제 회의 4건 처리 시간 비교 (2026-12-11) |
 | VAD | OFF | ON 시 실행 3.1배·커버리지 -13.2%p (이 환경) |
 | LLM 모델 | `gemma-4-e4b-it-4bit` | 정답지 44발화 대비 유사도 92.9% vs EXAONE 47.5% |
 | LLM temperature | 0.0 | MLX 4bit에서 0.0~0.5 결과 동일 관찰 |

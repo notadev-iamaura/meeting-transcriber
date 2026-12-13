@@ -1398,6 +1398,7 @@ class TranscriptResponse(BaseModel):
     summary_needs_review: bool = False
     mic_transcription: dict[str, Any] | None = None
     mic_echo_candidates: dict[int, int] = Field(default_factory=dict)
+    echo_folds: list[TranscriptUtteranceItem] = Field(default_factory=list)
     mic_echo_number_disagreements: dict[int, int] = Field(default_factory=dict)
     vocabulary_suggestions: list[VocabularyCorrection] = Field(default_factory=list)
 
@@ -3365,6 +3366,15 @@ async def get_transcript(
             self_speaker_id=own,
             self_speaker_source=origin,
             mic_echo_candidates=echo_review.candidates,
+            echo_folds=[
+                TranscriptUtteranceItem(
+                    text=piece["text"],
+                    start=piece["start"],
+                    end=piece["end"],
+                    speaker="마이크 중복 후보",
+                )
+                for piece in data.get("echo_folds", [])
+            ],
             mic_echo_number_disagreements=echo_review.number_disagreements,
             self_speaker_revision=hashlib.sha256(raw_candidate.encode()).hexdigest(),
             can_set_self_speaker=(

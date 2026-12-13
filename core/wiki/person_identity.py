@@ -20,7 +20,7 @@ def is_named_person_identity(value: object) -> bool:
     if not isinstance(value, str):
         return False
     name = value.strip("\"' \t\r\n")
-    if not name:
+    if not name or name == "화자 확인 필요":
         return False
     compact = re.sub(r"[\s_\-]+", "", name)
     return _ANONYMOUS_LABEL_RE.fullmatch(compact) is None

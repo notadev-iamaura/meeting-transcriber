@@ -897,8 +897,8 @@ def test_stt_model_ready_when_active_model_is_manual_import_path(tmp_path: Path)
     spec = get_default()
     manual_dir = Path(get_manual_import_dir(spec, base_dir=base_dir))
     manual_dir.mkdir(parents=True)
-    (manual_dir / "config.json").write_text("{}", encoding="utf-8")
-    (manual_dir / "weights.safetensors").write_bytes(b"weights")
+    for name in spec.required_files:
+        (manual_dir / name).write_bytes(b"{}")
     config = _make_config(base_dir, stt_model=str(manual_dir))
 
     check = check_stt_model(config)

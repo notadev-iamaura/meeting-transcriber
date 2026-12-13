@@ -50,7 +50,7 @@ def _reset_singletons() -> None:
 @pytest.fixture
 def config() -> AppConfig:
     """테스트용 AppConfig 인스턴스."""
-    cfg = AppConfig()
+    cfg = AppConfig(stt={"model_name": "mlx-community/whisper-large-v3-turbo"})
     # 기존 단위 테스트는 실제 미디어가 아닌 더미 바이트를 사용한다. 공통 품질
     # 게이트 자체를 검증하는 테스트만 명시적으로 다시 활성화한다.
     cfg.audio_quality.enabled = False
@@ -857,7 +857,7 @@ class TestTranscribe:
     ) -> None:
         """beam_size=10 설정 시 10이 transcribe()에 전달된다."""
         custom_config = AppConfig(
-            stt={"beam_size": 10},
+            stt={"model_name": "mlx-community/whisper-large-v3-turbo", "beam_size": 10},
             audio_quality={"enabled": False},
         )
         t = Transcriber(config=custom_config, model_manager=mock_manager)
@@ -878,7 +878,7 @@ class TestTranscribe:
     ) -> None:
         """word_timestamps=False 설정 시 mlx-whisper 호출에 그대로 전달된다."""
         custom_config = AppConfig(
-            stt={"word_timestamps": False},
+            stt={"model_name": "mlx-community/whisper-large-v3-turbo", "word_timestamps": False},
             audio_quality={"enabled": False},
         )
         t = Transcriber(config=custom_config, model_manager=mock_manager)
@@ -933,7 +933,7 @@ class TestTranscribe:
     ) -> None:
         """mlx-whisper가 batch_size를 명시 지원하면 설정값을 전달한다."""
         custom_config = AppConfig(
-            stt={"batch_size": 8},
+            stt={"model_name": "mlx-community/whisper-large-v3-turbo", "batch_size": 8},
             audio_quality={"enabled": False},
         )
         t = Transcriber(config=custom_config, model_manager=mock_manager)
@@ -1092,7 +1092,7 @@ class TestInitialPromptAndVadClipTimestamps:
     ) -> None:
         """initial_prompt가 설정되면 폴백 경로에서 whisper.transcribe에 전달된다."""
         # initial_prompt가 설정된 config 생성
-        config = AppConfig()
+        config = AppConfig(stt={"model_name": "mlx-community/whisper-large-v3-turbo"})
         config.audio_quality.enabled = False
         # getattr 폴백을 위해 직접 속성 설정
         config.stt.initial_prompt = "회의 전사 테스트 프롬프트"  # type: ignore[attr-defined]

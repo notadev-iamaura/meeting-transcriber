@@ -17,6 +17,7 @@ import yaml  # type: ignore[import-untyped]
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from core.huggingface_credentials import read_huggingface_cli_token
+from core.stt_model_registry import COHERE_MODEL
 
 logger = logging.getLogger(__name__)
 
@@ -282,7 +283,7 @@ class STTConfig(BaseModel):
         default="local",
         description="전사 처리 위치. local은 Mac 내부, openai는 명시적 외부 전송.",
     )
-    model_name: str = "mlx-community/whisper-large-v3-turbo"
+    model_name: str = COHERE_MODEL
     openai_model: Literal["gpt-4o-transcribe-diarize"] = Field(
         default="gpt-4o-transcribe-diarize",
         description="회의 타임스탬프를 보존하는 OpenAI 전사 모델.",
@@ -824,6 +825,8 @@ class SplitTrackProcessingConfig(BaseModel):
     native_capture: bool = True
     echo_suppression: bool = True
     echo_max_delay_ms: int = Field(default=1000, ge=40, le=1000)
+    adaptive_echo_delay: bool = True
+    cross_check_words: bool = True
     speech_floor_dbfs: float = Field(default=-67.0, ge=-80, le=-45)
     max_gain_db: float = Field(default=32.0, ge=0, le=42)
     silence_gap_seconds: float = Field(default=5.0, ge=1, le=45)

@@ -50,6 +50,7 @@ class RecordingStopOutcome(BaseModel):
     saved: bool
     discarded: bool
     short_recording: bool = False
+    low_signal: bool = False
     reason: str
     files: list[str]
     expected_files: int
@@ -78,6 +79,8 @@ class RecordingStatusResponse(BaseModel):
     is_system_audio: bool = False
     audio_levels: dict[str, float] | None = None
     quiet_channel: Literal["mic", "system"] | None = None
+    weak_channel: Literal["mic", "system"] | None = None
+    capture_mode: str = "unknown"
     gaps: list[RecordingGap] = Field(default_factory=list)
     last_error: RecordingErrorResponse | None = None
     last_stop: RecordingStopOutcome | None = None

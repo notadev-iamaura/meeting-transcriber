@@ -46,6 +46,23 @@ def _api(recorder: AudioRecorder) -> FastAPI:
     return app
 
 
+async def test_low_volume_mono_is_preserved_without_enqueue(tmp_path: Path) -> None:
+    """전체 RMS 하한보다 작은 녹음도 한 문장이 있으면 바이트 그대로 남긴다."""
+    recorder = AudioRecorder(config=AppConfig(paths=PathsConfig(base_dir=str(tmp_path))))
+    source = _capture(recorder, 60, b"\x00\x00")
+    with source.open("r+b") as stream:
+        stream.seek(44 + 32000 * 7)
+        stream.write(b"\x48\x00\xb8\xff" * 24000)
+    before = source.read_bytes()
+    completed = AsyncMock()
+    recorder.on_recording_complete(completed)
+    result, receipt = await recorder.stop_recording_with_outcome()
+    assert result and receipt and receipt["low_signal"] and not result.short_recording
+    assert result.file_path.parent == recorder._config.paths.short_recordings_dir
+    assert result.file_path.read_bytes() == before
+    completed.assert_not_called()
+
+
 @pytest.mark.parametrize(
     ("duration", "sample", "saved", "reason"),
     [
@@ -53,7 +70,7 @@ def _api(recorder: AudioRecorder) -> FastAPI:
         (30, b"\x00\x10\x00\xf0", True, ""),
         (29, b"\x00\x00", True, "30초"),
         (1, b"\x00\x10", True, "30초"),
-        (31, b"\x00\x00", False, "소리가 감지되지"),
+        (31, b"\x00\x00", True, "소리가 감지되지"),
     ],
 )
 def test_saved_and_discarded_receipts_match_disk_and_are_repeatable(
@@ -81,6 +98,8 @@ def test_saved_and_discarded_receipts_match_disk_and_are_repeatable(
         assert not source.exists()
         short = duration < recorder._min_duration
         assert outcome["short_recording"] is short
+        quiet = not short and not any(sample)
+        assert outcome["low_signal"] is quiet
         dest = (
             Path(response.json()["file_path"])
             if saved
@@ -89,13 +108,13 @@ def test_saved_and_discarded_receipts_match_disk_and_are_repeatable(
         assert dest.exists() is saved
         if saved:
             assert dest.read_bytes() == audio
-        if short:
+        if short or quiet:
             assert dest.parent == recorder._config.paths.short_recordings_dir
             assert not (recorder._audio_input_dir / source.name).exists()
             with wave.open(str(dest), "rb") as wav:
                 assert wav.getnframes() == duration * 16_000
             assert AudioRecorder(recorder._config).get_status()["has_short_recordings"]
-        if saved and not short:
+        if saved and not (short or quiet):
             done.assert_awaited_once()
         else:
             done.assert_not_called()

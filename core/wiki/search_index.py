@@ -9,6 +9,8 @@ from __future__ import annotations
 import logging
 import re
 import sqlite3
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
@@ -117,13 +119,14 @@ def _index_db_path(wiki_root: Path) -> Path:
     return wiki_root / ".index" / _DEFAULT_DB_NAME
 
 
-def _connect(db_path: Path) -> sqlite3.Connection:
-    """SQLite 연결을 생성하고 row_factory/WAL 을 설정한다."""
+@contextmanager
+def _connect(db_path: Path) -> Iterator[sqlite3.Connection]:
+    """위키 색인 작업별로 트랜잭션을 마치고 연결을 닫는다."""
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path))
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    return conn
+    with closing(sqlite3.connect(str(db_path))) as conn, conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        yield conn
 
 
 def _ensure_schema(conn: sqlite3.Connection) -> None:

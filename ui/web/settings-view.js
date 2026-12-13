@@ -789,7 +789,7 @@
                 '  </section>',
                 '  <section class="settings-section">',
                 '    <h3 class="settings-section-title">환각(Hallucination) 필터</h3>',
-                '    <p class="settings-section-desc">Whisper 가 무음/잡음 구간에서 생성하는 가짜 텍스트를 제거해요. 너무 공격적이면 실제 발화도 삭제되니 0.9 권장.</p>',
+                '    <p class="settings-section-desc">Cohere는 구간 전체가 반복될 때 반복 필터를 적용해요. Whisper는 구간 안의 반복과 무음 확률도 확인해요.</p>',
                 '    <div class="settings-group">',
                 '      <div class="setting-row">',
                 '        <label class="setting-label" for="settingsHfEnabled">필터 사용</label>',

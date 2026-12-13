@@ -12,6 +12,14 @@ from pathlib import Path
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def isolated_hf_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """사용자 캐시 환경과 격리해 기본 경로와 명시한 캐시 경로를 따로 검증한다."""
+    monkeypatch.delenv("HF_HOME", raising=False)
+    monkeypatch.delenv("HF_HUB_CACHE", raising=False)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
+
+
 @pytest.fixture
 def base_spec():
     """테스트용 기본 STTModelSpec 인스턴스.
@@ -46,14 +54,12 @@ class TestGetModelStatus:
         spec = replace(base_spec, model_path=str(model_dir))
         assert get_model_status(spec) == ModelStatus.READY
 
-    def test_HF_캐시에_존재하는_모델_READY(self, base_spec, tmp_path, monkeypatch):
+    def test_HF_캐시에_존재하는_모델_READY(self, base_spec):
         """HF repo ID 형태의 model_path는 HF 캐시를 확인해야 한다."""
         from core.stt_model_status import ModelStatus, get_model_status
 
-        # 가짜 HF 홈을 tmp_path로 지정
-        fake_home = tmp_path / "home"
         cache_dir = (
-            fake_home
+            Path.home()
             / ".cache"
             / "huggingface"
             / "hub"
@@ -64,8 +70,6 @@ class TestGetModelStatus:
         cache_dir.mkdir(parents=True)
         (cache_dir / "config.json").write_text("{}")
         (cache_dir / "model.safetensors").write_bytes(b"x" * 16)
-
-        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
 
         spec = replace(
             base_spec,
@@ -157,29 +161,25 @@ class TestGetActualSizeMb:
 
         assert get_actual_size_mb(str(tmp_path / "none")) == 0.0
 
-    def test_HF_repo_id는_HF_캐시_크기_반환(self, tmp_path, monkeypatch):
+    def test_HF_repo_id는_HF_캐시_크기_반환(self):
         """HF repo ID 형태의 경로는 ~/.cache/huggingface/hub 에서 크기 계산."""
         from core.stt_model_status import get_actual_size_mb
 
         # 가짜 HF 캐시 디렉토리 생성
-        fake_home = tmp_path
-        cache_dir = fake_home / ".cache" / "huggingface" / "hub" / "models--owner--repo"
+        cache_dir = Path.home() / ".cache" / "huggingface" / "hub" / "models--owner--repo"
         snapshots = cache_dir / "snapshots" / "abcd1234"
         snapshots.mkdir(parents=True)
         # 2MB 파일
         (snapshots / "weights.safetensors").write_bytes(b"x" * 2 * 1024 * 1024)
 
-        monkeypatch.setattr("pathlib.Path.home", lambda: fake_home)
-
         size = get_actual_size_mb("owner/repo")
         # 회귀 방지: HF repo ID 가 0.0 이 아닌 실제 캐시 크기를 반환해야 함
         assert size > 1.5, f"HF 캐시 크기 계산 실패: {size}MB"
 
-    def test_HF_repo_id_캐시_없으면_0(self, tmp_path, monkeypatch):
+    def test_HF_repo_id_캐시_없으면_0(self):
         """HF repo ID 가 캐시되지 않았으면 0.0 반환."""
         from core.stt_model_status import get_actual_size_mb
 
-        monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
         assert get_actual_size_mb("owner/non-existent") == 0.0
 
     def test_디스크_크기_반복계산은_TTL_캐시를_사용(self, tmp_path, monkeypatch):

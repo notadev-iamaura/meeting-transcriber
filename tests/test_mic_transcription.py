@@ -213,6 +213,20 @@ async def request(env: Any, method: str, suffix: str) -> httpx.Response:
         return await client.request(method, f"/api/meetings/{env.mid}/{suffix}")
 
 
+async def test_folded_echo_is_reviewable_but_not_a_transcript_row(env: Any) -> None:
+    """접은 음성이 단독 발언으로 다시 나오지 않고 시각과 원문은 조회할 수 있다."""
+    folded = {"text": "금요일에 전달하겠습니다", "start": 2.1, "end": 3.9}
+    atomic_write_json_pinned(env.source, {**env.original, "echo_folds": [folded]}, backup=True)
+    response = await request(env, "GET", "transcript")
+    assert response.status_code == 200
+    data = response.json()
+    assert len(data["utterances"]) == len(env.original["utterances"])
+    assert data["echo_folds"][0]["text"] == folded["text"]
+    assert data["echo_folds"][0]["start"] == folded["start"]
+    assert data["echo_folds"][0]["speaker"] != "나"
+    assert data["mic_transcription"]["split_playback_available"]
+
+
 @pytest.mark.parametrize("track", ["mic", "system", "mix"])
 async def test_original_recording_clip_pcm_and_ranges(env: Any, track: str) -> None:
     """원본의 같은 2초에 실제로 겹친 두 신호를 각 채널·혼합과 샘플 단위로 대조한다."""

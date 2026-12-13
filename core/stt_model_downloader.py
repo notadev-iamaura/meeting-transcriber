@@ -332,6 +332,11 @@ class STTModelDownloader:
         await _await_thread_result(
             snapshot_download,
             repo_id=spec.hf_source,
+            **(
+                {"revision": spec.revision, "allow_patterns": list(spec.required_files)}
+                if spec.revision
+                else {}
+            ),
         )
 
     async def _direct_url_download(self, spec: STTModelSpec, job: DownloadJob) -> None:

@@ -291,13 +291,8 @@ async def activate_stt_model(request: Request, model_id: str) -> dict[str, Any]:
         )
 
     previous_model = config.stt.model_name
-    from core.stt_model_status import get_effective_model_path
-
-    spec_path = get_effective_model_path(spec, base_dir=base_dir)
-    if spec_path.startswith(("~", "/", "./", "../")):
-        new_path = str(Path(spec_path).expanduser())
-    else:
-        new_path = spec_path
+    # 설정과 대기열에는 모델 식별자를 남긴다. 전사 시 수동 설치 및 캐시 경로를 해석한다.
+    new_path = spec.model_path
 
     config_path = _request_config_path(request)
     try:
@@ -361,7 +356,7 @@ class STTImportRequest(BaseModel):
         ...,
         description=(
             "사용자가 다운로드한 파일들이 있는 로컬 디렉토리 절대 경로. "
-            "해당 디렉토리 안에 config.json 과 weights.safetensors 파일이 있어야 한다."
+            "해당 디렉토리 안에 모델별 필수 파일이 모두 있어야 한다."
         ),
     )
 
@@ -403,7 +398,7 @@ async def get_stt_manual_download_info(
         target_directory=target_dir,
         instructions=(
             "1) 아래 파일들을 브라우저로 각각 다운로드하세요.\n"
-            f"2) 다운로드한 파일 2개를 한 폴더에 모으세요 (예: ~/Downloads/{spec.id}/).\n"
+            f"2) 다운로드한 파일 {len(files)}개를 한 폴더에 모으세요 (예: ~/Downloads/{spec.id}/).\n"
             "3) '가져오기' 버튼을 누르고 해당 폴더 경로를 입력하면 앱이 자동으로 "
             f"{target_dir} 로 복사합니다.\n"
             "4) 이후 '활성화' 버튼으로 이 모델을 사용할 수 있어요."
@@ -432,14 +427,14 @@ async def import_stt_manual(
             detail=f"폴더를 찾을 수 없어요: {body.source_dir}",
         )
 
-    required = ["config.json", "weights.safetensors"]
+    required = spec.required_files
     missing = [name for name in required if not (source / name).is_file()]
     if missing:
         raise HTTPException(
             status_code=400,
             detail=(
                 f"다음 파일이 폴더에 없어요: {', '.join(missing)}. "
-                "HuggingFace에서 받은 두 파일을 모두 같은 폴더에 넣어 주세요."
+                "HuggingFace에서 받은 필수 파일을 모두 같은 폴더에 넣어 주세요."
             ),
         )
 
