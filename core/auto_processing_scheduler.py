@@ -244,7 +244,18 @@ class AutoProcessingScheduler:
             result = await self._execute_run_once(self._config, scheduled=True)
             if result.errors:
                 return False
-            await asyncio.to_thread(atomic_write_json_pinned, marker, {"start": key}, backup=False)
+            summary: dict[str, Any] = {"start": key}
+            if self._config.correction_memory.enabled and self._seconds_left() > 0:
+                from core.correction_memory import nightly_review
+                from core.user_settings import UserSettingsError
+
+                try:
+                    summary["review"] = await run_during_window(
+                        lambda: asyncio.to_thread(nightly_review, self._config), self._seconds_left
+                    )
+                except (OSError, ValueError, UserSettingsError, NightlyWindowClosed) as exc:
+                    logger.warning(f"야간 표기 검토 보류 ({type(exc).__name__})")
+            await asyncio.to_thread(atomic_write_json_pinned, marker, summary, backup=False)
             return True
 
     def seconds_until_next_run(self, now: datetime | None = None) -> float:

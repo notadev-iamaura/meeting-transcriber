@@ -156,6 +156,10 @@ async def test_catch_up_range_actual_db_and_restart(env: SimpleNamespace) -> Non
     start = target.replace(hour=1)
     assert await env.scheduler._run_scheduled_window(start)
     assert env.scheduler.last_result.queued == 5
+    from core.correction_memory import last_nightly_review
+
+    totals = last_nightly_review(env.config)
+    assert totals and totals["date"] == start.date().isoformat() and totals["improved"] == 0
     for job_id in [eligible, *more]:
         job = env.db.get_job(job_id)
         assert (job.status, job.requested_action, job.stt_provider, job.stt_model) == (

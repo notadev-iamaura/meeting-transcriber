@@ -118,6 +118,11 @@ def _digest(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+def _turns_digest(turns: list[dict[str, Any]]) -> str:
+    """안건과 표기 검토가 동일한 전사 버전을 보도록 지문 형식을 공유한다."""
+    return _digest(json.dumps(turns, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+
+
 def _index_path(config: AppConfig, meeting_id: str) -> Path:
     """ID·원문 중복 보관 없이 Wiki의 파생 색인에 저장한다."""
     cp = checkpoint_dir(config, meeting_id)
@@ -131,15 +136,14 @@ def _index_path(config: AppConfig, meeting_id: str) -> Path:
 
 def _snapshot(
     config: AppConfig, meeting_id: str, *, markdown: str | None = None
-) -> tuple[list[dict[str, Any]], str, str, str]:
+) -> tuple[dict[str, Any], str, str, str]:
     _, source = read_source(config, meeting_id)
     turns = source.get("utterances")
     if not isinstance(turns, list) or not all(isinstance(t, dict) for t in turns):
         raise ValueError("안건 색인을 위한 발언 형식이 잘못되었습니다")
     if markdown is None:
         markdown = minutes.current_minutes_markdown(config, meeting_id) or ""
-    digest = _digest(json.dumps(turns, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
-    return turns, markdown, digest, str(source.get("search_revision") or "")
+    return source, markdown, _turns_digest(turns), str(source.get("search_revision") or "")
 
 
 def _words(text: str) -> set[str]:
@@ -284,7 +288,8 @@ def refresh_agenda_records(
 ) -> int:
     """회의 쓰기 잠금 안에서 현재 원문의 분석 결과만 게시한다. 재시도 때 동일본은 재사용한다."""
     path = _index_path(config, meeting_id)
-    turns, markdown, digest, revision = _snapshot(config, meeting_id)
+    source, markdown, digest, revision = _snapshot(config, meeting_id)
+    turns = source["utterances"]
     prior = _read_index(path)
     minutes_digest = _digest(markdown)
     # 전사 편집 전 작성한 회의록이 수정된 결정·기한을 다시 끌어오지 못하게 한다.
@@ -299,18 +304,73 @@ def refresh_agenda_records(
             and prior.get("minutes_bound") is True
         )
     )
-    seal = {
+    seal: dict[str, Any] = {
         "version": _VERSION,
         "source_digest": digest,
         "minutes_digest": minutes_digest,
         "revision": revision,
         "minutes_bound": bound,
     }
-    if all(prior.get(k) == v for k, v in seal.items()) and isinstance(prior.get("groups"), list):
+    unchanged = all(prior.get(k) == v for k, v in seal.items()) and isinstance(
+        prior.get("groups"), list
+    )
+    if config.correction_memory.enabled:
+        # 본문이 같아도 원음 확인과 되돌림 기록은 별도로 달라질 수 있다.
+        seal["listening_digest"] = _digest(
+            json.dumps(source.get("listening_reviews", {}), sort_keys=True)
+        )
+    if unchanged and (
+        not config.correction_memory.enabled
+        or (
+            prior.get("listening_digest") == seal["listening_digest"]
+            and isinstance(prior.get("spelling_refs"), dict)
+        )
+    ):
         return len(prior["groups"])
-    groups = _compile(turns, markdown if bound else "")
+    groups = prior["groups"] if unchanged else _compile(turns, markdown if bound else "")
+    if config.correction_memory.enabled:
+        from core.correction_memory import spelling_refs
+
+        seal["spelling_refs"] = spelling_refs(turns, source)
+        seal["has_reviews"] = bool(source.get("listening_reviews"))
     atomic_write_json_pinned(path, {**seal, "groups": groups})
     return len(groups)
+
+
+def spelling_index(
+    config: AppConfig, meeting_id: str, *, reviewed_only: bool = False
+) -> tuple[str, dict[str, list[int]]]:
+    """원문을 열기 전, 표기 지문별로 대조할 발화 위치만 읽는다."""
+    data = _read_index(_index_path(config, meeting_id))
+    if reviewed_only and not data.get("has_reviews"):
+        return "", {}
+    refs, digest = data.get("spelling_refs"), data.get("source_digest")
+    if not isinstance(refs, dict) or not isinstance(digest, str):
+        return "", {}
+    return digest, {
+        key: indices
+        for key, indices in refs.items()
+        if isinstance(indices, list) and all(type(i) is int and i >= 0 for i in indices)
+    }
+
+
+def reviewed_source(config: AppConfig, meeting_id: str) -> dict[str, Any] | None:
+    """원음 검수 기록이 있고 현재 원문과 일치하는 안건만 집계에 포함한다."""
+    data = _read_index(_index_path(config, meeting_id))
+    if not data.get("has_reviews"):
+        return None
+    return current_source(config, meeting_id, data["source_digest"])
+
+
+def current_source(config: AppConfig, meeting_id: str, digest: str) -> dict[str, Any]:
+    """전사 변경·삭제 시 이전 색인의 표기 후보가 사용되지 않게 한다."""
+    _, source = read_source(config, meeting_id)
+    turns = source.get("utterances")
+    if not isinstance(turns, list) or not all(isinstance(row, dict) for row in turns):
+        raise ValueError("발화 형식이 잘못되었습니다.")
+    if _turns_digest(turns) != digest:
+        raise ValueError("전사와 안건 기록의 버전이 다릅니다.")
+    return source
 
 
 async def refresh_after_write(
@@ -408,7 +468,8 @@ def agenda_for_topic(
         prior = _read_index(_index_path(config, meeting_id))
         if not prior:
             return None
-        turns, markdown, digest, revision = _snapshot(config, meeting_id)
+        source, markdown, digest, revision = _snapshot(config, meeting_id)
+        turns = source["utterances"]
         if (
             prior.get("source_digest") != digest
             or prior.get("minutes_digest") != _digest(markdown)

@@ -13,6 +13,7 @@ from collections.abc import Iterable
 from itertools import pairwise
 
 from config import AppConfig
+from core.correction_memory import Spellings, _word, as_queried
 from core.search_revision import filter_current_results, read_source
 from core.speaker_labels import read_speaker_labels
 from search.hybrid_search import SearchResult
@@ -179,7 +180,7 @@ def topic_evidence(
                 if count:
                     frequencies[i] = count
                 for row in db.execute(
-                    f"SELECT {_COLUMNS} FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY bm25(chunks_fts) LIMIT ?",
+                    f"SELECT {_COLUMNS} FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY bm25(chunks_fts), date DESC, meeting_id DESC, chunk_id LIMIT ?",
                     (match, limit),
                 ):
                     extra[row["chunk_id"]] = row
@@ -205,7 +206,11 @@ def topic_evidence(
         # 가장 밀도 높은 토론을 우선하고, 반복해서 다룬 회의에만 가점을 준다.
         scores[mid] = sum(relevance[r.chunk_id] / (3**i) for i, r in enumerate(parents[:3]))
     best = max(scores.values(), default=0)
-    ranked = sorted(groups, key=lambda mid: (scores[mid], groups[mid][0].score), reverse=True)
+    ranked = sorted(
+        groups,
+        key=lambda mid: (scores[mid], groups[mid][0].score, groups[mid][0].date, mid),
+        reverse=True,
+    )
     ranked = [mid for mid in ranked if not best or scores[mid] >= best * 0.55]
     phrase_match = False
     if ranked and len(words) >= 4:
@@ -256,6 +261,77 @@ def topic_evidence(
             output.append((parents, turns))
         if len(output) >= min(3, config.chat.source_focus_max_calls):
             break
+    return output
+
+
+def history_evidence(
+    config: AppConfig, topic: str, spelling: Spellings
+) -> list[tuple[list[SearchResult], list[SourceCandidate]]]:
+    """주제어마다 승인된 별칭을 OR로 묶고 최초 회의와 최근 회의들을 날짜순으로 대조한다."""
+    from search.topic_minutes import _normalized, _present, _terms
+
+    def phrase(word: str) -> str:
+        return 'text : "' + word.replace('"', '""') + '"*'
+
+    rest = topic
+    groups: dict[str, list[str]] = defaultdict(list)
+    for form, variant in spelling:
+        groups[form].append(variant)
+        rest = _word(form).sub(" ", rest)
+    clauses = [
+        "(" + " OR ".join(phrase(v) for v in [form, *variants]) + ")"
+        for form, variants in groups.items()
+    ]
+    clauses.extend(phrase(w) for w in _terms(rest))
+    if not clauses:
+        return []
+    match = " AND ".join(clauses)
+    limit = config.chat.history_max_meetings
+    try:
+        with _readonly_index(config) as db:
+            # 동점 청크가 많은 회의 한 건이 다른 회의를 밀어내지 않도록 회의 단위로 고른다.
+            base = "SELECT meeting_id, MAX(date) AS stamp FROM chunks_fts WHERE chunks_fts MATCH ? GROUP BY meeting_id "
+            first = db.execute(base + "ORDER BY stamp, meeting_id LIMIT 1", (match,)).fetchone()
+            if first is None:
+                return []
+            ids = [
+                r[0]
+                for r in db.execute(
+                    base + "ORDER BY stamp DESC, meeting_id DESC LIMIT ?", (match, limit)
+                )
+            ]
+            if first[0] not in ids:
+                ids[-1] = first[0]
+            slots = ",".join("?" for _ in ids)
+            rows = db.execute(
+                f"SELECT {_COLUMNS} FROM (SELECT {_COLUMNS}, ROW_NUMBER() OVER ("
+                "PARTITION BY meeting_id ORDER BY CAST(chunk_index AS INTEGER) DESC, chunk_id) AS n "
+                f"FROM chunks_fts WHERE chunks_fts MATCH ? AND meeting_id IN ({slots})) "
+                "WHERE n <= ? ORDER BY date DESC, meeting_id DESC, n DESC",
+                (match, *ids, config.chat.source_context_max_chunks),
+            )
+            found = _rows(config, rows)
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        logger.warning(f"안건 변경 이력 대조 보류 ({type(exc).__name__})")
+        return []
+
+    by_meeting: dict[str, list[SearchResult]] = defaultdict(list)
+    for row in found:
+        by_meeting[row.meeting_id].append(row)
+    output = []
+    required = _terms(topic)
+    for parents in by_meeting.values():
+        turns = []
+        for turn in build_source_candidates(config, parents):
+            body = _normalized(as_queried(turn.quote.text, spelling))
+            if (
+                not turn.context_only
+                and all(_present(t, body) for t in required)
+                and all(_word(form).search(body) for form in groups)
+            ):
+                turns.append(turn)
+        if turns:
+            output.append((parents, turns))
     return output
 
 

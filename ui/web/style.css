@@ -3686,6 +3686,7 @@ dialog.transcription-model-dialog::backdrop {
 .mic-folds li { margin-top: 8px; overflow-wrap: anywhere; }
 .mic-folds button { margin-left: 4px; }
 
+.listen-queue:not([hidden]),
 .mic-echo-review:not([hidden]) {
   display: flex;
   align-items: center;
@@ -3699,6 +3700,28 @@ dialog.transcription-model-dialog::backdrop {
   font-size: 12px;
   color: var(--text-secondary);
 }
+
+.listen-queue, .listen-reason {
+  font-size: 13px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+  background: var(--bg-secondary);
+  border-radius: var(--radius);
+  padding: 8px 12px;
+  overflow-wrap: anywhere;
+}
+.listen-reason { margin-bottom: 8px; }
+.listen-request, .listen-done {
+  font: inherit;
+  font-size: 12px;
+  color: var(--accent-text);
+  border: 0;
+  background: transparent;
+}
+.listen-request { padding: 2px 4px; cursor: pointer; }
+.listen-request:hover { text-decoration: underline; }
+.listen-done { color: var(--text-secondary); }
+.listen-queue button[hidden] { display: none; }
 
 .mic-echo-comparison {
   display: none;
@@ -5587,6 +5610,7 @@ dialog.self-speaker-dialog { width: min(380px, calc(100vw - 32px)); }
 
 .utterance-edit-actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 6px;
   margin-top: 6px;

@@ -1400,6 +1400,8 @@ class TranscriptResponse(BaseModel):
     mic_echo_candidates: dict[int, int] = Field(default_factory=dict)
     echo_folds: list[TranscriptUtteranceItem] = Field(default_factory=list)
     mic_echo_number_disagreements: dict[int, int] = Field(default_factory=dict)
+    listening_requests: dict[int, str] = Field(default_factory=dict)
+    listened: list[int] = Field(default_factory=list)
     vocabulary_suggestions: list[VocabularyCorrection] = Field(default_factory=list)
 
 
@@ -3353,6 +3355,38 @@ async def get_transcript(
             if origin == "microphone" and own == SELF_SPEAKER
             else MicEchoReview()
         )
+        requests: dict[int, str] = {}
+        listened: list[int] = []
+        if (
+            not readonly
+            and job is not None
+            and job.status == "completed"
+            and not getattr(job, "audio_expired_at", "")
+        ):
+            from core.listening_review import listening_requests, review_for
+
+            def _review_rows() -> tuple[dict[int, str], list[int]]:
+                try:
+                    raw = json.loads(
+                        read_text_no_follow(checkpoints_dir / meeting_id / "transcribe.json")
+                    )
+                    segments = raw.get("segments") if isinstance(raw, dict) else None
+                except (OSError, ValueError):
+                    segments = None
+                from config import CorrectionMemoryConfig
+
+                threshold = getattr(
+                    config, "correction_memory", CorrectionMemoryConfig()
+                ).review_logprob
+                assert data is not None
+                return listening_requests(
+                    data,
+                    echo_review.number_disagreements,
+                    segments if isinstance(segments, list) else [],
+                    threshold,
+                ), [i for i in range(len(utterances)) if review_for(data, i)]
+
+            requests, listened = await asyncio.to_thread(_review_rows)
         return TranscriptResponse(
             utterances=utterances,
             meeting_id=meeting_id,
@@ -3376,6 +3410,8 @@ async def get_transcript(
                 for piece in data.get("echo_folds", [])
             ],
             mic_echo_number_disagreements=echo_review.number_disagreements,
+            listening_requests=requests,
+            listened=listened,
             self_speaker_revision=hashlib.sha256(raw_candidate.encode()).hexdigest(),
             can_set_self_speaker=(
                 completed
@@ -3703,6 +3739,8 @@ class VocabularyEditContext(BaseModel):
 
     utterance_index: int = Field(ge=0)
     before_text: str = Field(max_length=10000)
+    listened: bool = Field(default=False, strict=True)
+    expected_revision: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
 
 
 class TranscriptUpdateRequest(BaseModel):
@@ -3839,14 +3877,19 @@ async def update_transcript(
 
     try:
         # 기존 데이터 로드 (num_speakers 등 메타 필드 보존)
-        def _load() -> dict[str, Any]:
-            return cast(dict[str, Any], json.loads(read_text_no_follow(target)))
+        def _load() -> tuple[dict[str, Any], str]:
+            raw = read_text_no_follow(target)
+            return json.loads(raw), hashlib.sha256(raw.encode()).hexdigest()
 
-        existing = await asyncio.to_thread(_load)
+        existing, revision = await asyncio.to_thread(_load)
+        text_changed = True
 
         suggestions: list[VocabularyCorrection] = []
         if body.vocabulary_edit is None:
             new_utterances = [u.model_dump() for u in body.utterances]
+            existing.pop("listening_reviews", None)
+            existing.pop("spelling_audit", None)
+            existing.pop("repeat_checks", None)
             existing["num_speakers"] = len(
                 {u["speaker"] for u in new_utterances if u["speaker"] != "UNKNOWN"}
             )
@@ -3869,24 +3912,48 @@ async def update_transcript(
                 raise HTTPException(
                     status_code=409, detail="발화가 변경되었습니다. 최신 전사문을 확인해 주세요."
                 )
-            suggestions = suggest_vocabulary_edits(edit.before_text, patch.text)
-            if current["text"] == patch.text:
+            text_changed = current["text"] != patch.text
+            if edit.listened:
+                from api.routers.transcription_models import require_loopback_server
+
+                require_loopback_server(config, request, feature_label="원음 확인")
+                queue = _get_job_queue(request)
+                job = await asyncio.to_thread(
+                    getattr(queue, "queue", queue).get_job_by_meeting_id, meeting_id
+                )
+                require_unexpired_audio(job)
+                if revision != edit.expected_revision or current["text"] != edit.before_text:
+                    raise HTTPException(409, "전사문이 바뀌었어요. 원음을 다시 확인해 주세요.")
+                if not patch.text.strip() or not 0 <= patch.start < patch.end:
+                    raise HTTPException(422, "확인한 발화의 시각과 내용을 확인해 주세요.")
+            else:
+                suggestions = suggest_vocabulary_edits(edit.before_text, patch.text)
+            if not text_changed and not edit.listened:
                 # 응답을 잃어 재시도해도 전사를 다시 쓰거나 재색인을 반복하지 않는다.
                 result = await get_transcript(request, meeting_id)
                 result.vocabulary_suggestions = suggestions
                 return result
-            new_utterances[index] = {
-                **current,
-                "original_text": current.get("original_text", current["text"]),
-                "text": patch.text,
-                "was_corrected": True,
-            }
+            if text_changed:
+                new_utterances[index] = {
+                    **current,
+                    "original_text": current.get("original_text", current["text"]),
+                    "text": patch.text,
+                    "was_corrected": True,
+                }
+                existing.get("listening_reviews", {}).pop(str(index), None)
+                if not edit.listened:
+                    existing.get("spelling_audit", {}).pop(str(index), None)
+            if edit.listened:
+                from core.listening_review import mark_reviewed
+
+                mark_reviewed(existing, index, edit.before_text)
         existing["utterances"] = new_utterances
 
         from core.search_revision import meeting_date
 
-        existing["meeting_date"] = meeting_date(config, meeting_id, existing)
-        existing["search_revision"] = uuid.uuid4().hex
+        if text_changed:
+            existing["meeting_date"] = meeting_date(config, meeting_id, existing)
+            existing["search_revision"] = uuid.uuid4().hex
 
         await asyncio.to_thread(
             _atomic_write_json_pinned,
@@ -3909,7 +3976,8 @@ async def update_transcript(
     from core.agenda_records import refresh_after_write
 
     await refresh_after_write(config, meeting_id)
-    await schedule_edited_reindex(request.app, meeting_id)
+    if text_changed:
+        await schedule_edited_reindex(request.app, meeting_id)
     logger.info(
         "전사문 수동 편집 저장: meeting_id=%s, utterances=%d",
         meeting_id,
@@ -3986,9 +4054,11 @@ async def replace_transcript_pattern(
 
         total_changes = 0
         updated_count = 0
-        for u in utterances:
+        for index, u in enumerate(utterances):
             text = u.get("text", "")
             if body.find in text:
+                existing.get("listening_reviews", {}).pop(str(index), None)
+                existing.get("spelling_audit", {}).pop(str(index), None)
                 new_text = text.replace(body.find, body.replace)
                 change_count = text.count(body.find)
                 total_changes += change_count

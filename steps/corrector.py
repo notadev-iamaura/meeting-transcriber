@@ -14,6 +14,7 @@ EXAONE 전사문 보정기 모듈 (Transcript Corrector Module)
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -37,6 +38,7 @@ from core.user_settings import build_corrector_snapshot
 from steps.merger import MergedResult, MergedUtterance
 
 logger = logging.getLogger(__name__)
+_HELD_REASONS = {"semantic_review_hold", "numeric_changed", "negation_changed"}
 
 # 폴백 시스템 프롬프트 (사용자 설정 저장소 로드 실패 시에만 사용)
 # 정상 경로에서는 core.user_settings.build_corrector_snapshot()이 반환하는
@@ -155,6 +157,8 @@ class CorrectedResult:
     total_failed: int = 0
     correction_failures: list[CorrectionFailure] = field(default_factory=list)
     echo_folds: list[dict[str, Any]] = field(default_factory=list)
+    spelling_audit: dict[str, dict[str, str]] = field(default_factory=dict)
+    repeat_checks: dict[str, str] = field(default_factory=dict)
 
     @property
     def failed_indices(self) -> list[int]:
@@ -204,6 +208,8 @@ class CorrectedResult:
             "correction_failures": [asdict(item) for item in self.correction_failures],
             "failure_tracking_complete": self.failure_tracking_complete,
             **({"echo_folds": self.echo_folds} if self.echo_folds else {}),
+            **({"spelling_audit": self.spelling_audit} if self.spelling_audit else {}),
+            **({"repeat_checks": self.repeat_checks} if self.repeat_checks else {}),
         }
 
     def save_checkpoint(self, output_path: Path) -> None:
@@ -242,6 +248,8 @@ class CorrectedResult:
             total_corrected=data.get("total_corrected", 0),
             total_failed=data.get("total_failed", 0),
             echo_folds=data.get("echo_folds", []),
+            spelling_audit=data.get("spelling_audit", {}),
+            repeat_checks=data.get("repeat_checks", {}),
             correction_failures=[
                 CorrectionFailure(**item) for item in data.get("correction_failures", [])
             ],
@@ -444,7 +452,6 @@ def _find_suspicious_correction_reason(
         return "numeric_changed"
     if _negation_signature(original) != _negation_signature(candidate):
         return "negation_changed"
-
     if original_len >= 18 and candidate_len <= 6:
         return "destructive_shortening"
     if original_len >= 18 and candidate_len / max(original_len, 1) < 0.35:
@@ -491,6 +498,10 @@ def _find_suspicious_correction_reason(
     ):
         return f"line_shift_to_{best_other_idx}"
 
+    from core.listening_review import facts_changed
+
+    if facts_changed(original, candidate):
+        return "semantic_review_hold"
     return None
 
 
@@ -936,6 +947,9 @@ class Corrector:
         retry_size = max(1, self._base_batch_size // 2)
         guard_size = guard_batch_size or self._resolve_batch_size(len(source))
         ordered = sorted(failures, key=lambda item: item.index)
+        if guard_batch_size is not None:
+            # 자동 재시도로 의미 변경 경고를 지우지 않는다. 명시적인 수동 재검수는 별도다.
+            ordered = [f for f in ordered if f.reason not in _HELD_REASONS]
         for offset in range(0, len(ordered), retry_size):
             group = ordered[offset : offset + retry_size]
             batch = [source[item.index] for item in group]
@@ -963,9 +977,6 @@ class Corrector:
             )
             rejected = {item.index: item for item in retry_issues}
             for local, issue in enumerate(group):
-                if local in rejected:
-                    unresolved[issue.index] = replace(issue, reason=rejected[local].reason)
-                    continue
                 candidate = retried[local]
                 # 작은 요청에서도 원래 배치의 이웃 문장을 복사하거나 합치면 거절한다.
                 window_start = (issue.index // guard_size) * guard_size
@@ -974,11 +985,14 @@ class Corrector:
                     _find_suspicious_correction_reason(
                         window,
                         idx=issue.index - window_start + 1,
-                        candidate=candidate.text,
+                        candidate=corrections[local + 1],
                     )
                     if candidate.was_corrected
+                    or (local in rejected and rejected[local].reason == "semantic_review_hold")
                     else None
                 )
+                if local in rejected:
+                    reason = reason or rejected[local].reason
                 if reason is not None:
                     unresolved[issue.index] = replace(issue, reason=reason)
                     continue
@@ -991,6 +1005,8 @@ class Corrector:
             total_corrected=sum(item.was_corrected for item in utterances),
             total_failed=len(unresolved),
             echo_folds=corrected.echo_folds,
+            spelling_audit=corrected.spelling_audit,
+            repeat_checks=corrected.repeat_checks,
             correction_failures=[unresolved[index] for index in sorted(unresolved)],
         )
 
@@ -1013,7 +1029,9 @@ class Corrector:
             total_failed=failed,
             correction_failures=failures,
         )
-        if failures and any(item.reason != "backend_failure" for item in failures):
+        if failures and any(
+            item.reason not in _HELD_REASONS | {"backend_failure"} for item in failures
+        ):
             return self._retry_known_failures(
                 backend, result, failures, system_prompt, guard_batch_size=len(batch)
             )
@@ -1046,6 +1064,8 @@ class Corrector:
     async def correct(
         self,
         merged: MergedResult,
+        *,
+        meeting_id: str | None = None,
     ) -> CorrectedResult:
         """병합된 전사 결과를 보정한다.
 
@@ -1054,6 +1074,7 @@ class Corrector:
 
         Args:
             merged: 병합된 전사 결과
+            meeting_id: 복기 대상에서 제외할 현재 회의. 독립 비교에는 힌트를 쓰지 않는다.
 
         Returns:
             보정된 결과 (CorrectedResult)
@@ -1088,10 +1109,25 @@ class Corrector:
 
         logger.info(f"배치 수: {len(batches)}")
 
+        from core.correction_memory import Pattern, apply_verified, correction_plan, repeat_checks
+        from core.listening_review import application_proof
+
+        hints = [""] * len(batches)
+        rules: list[Pattern] = []
+        checks: dict[str, str] = {}
+        if meeting_id and isinstance(self._config, AppConfig):
+            checks = await asyncio.to_thread(
+                repeat_checks, self._config, meeting_id, [u.text for u in merged.utterances]
+            )
+            hints, rules = await asyncio.to_thread(
+                correction_plan, self._config, meeting_id, [[u.text for u in b] for b in batches]
+            )
+
         all_corrected: list[CorrectedUtterance] = []
         total_corrected = 0
         total_failed = 0
         all_failures: list[CorrectionFailure] = []
+        audit: dict[str, dict[str, str]] = {}
 
         try:
             # PERF-001: 다음 단계(summarizer)에서도 exaone을 사용하므로
@@ -1106,9 +1142,26 @@ class Corrector:
 
                     # 별도 스레드에서 실행 (동기 호출이 블로킹이므로)
                     batch_result = await await_native_inference(
-                        self._correct_batch_with_retry, backend, batch, system_prompt
+                        self._correct_batch_with_retry,
+                        backend,
+                        batch,
+                        system_prompt + hints[batch_idx],
                     )
 
+                    if rules:
+                        held = set(batch_result.failed_indices)
+                        for i, row in enumerate(batch_result.utterances):
+                            if i not in held:
+                                before = row.text
+                                row.text = apply_verified(rules, row.original_text, row.text)
+                                if before != row.text:
+                                    row.was_corrected = row.text != row.original_text
+                                    audit[str(len(all_corrected) + i)] = application_proof(
+                                        before, row.text
+                                    )
+                        batch_result.total_corrected = sum(
+                            row.was_corrected for row in batch_result.utterances
+                        )
                     all_failures.extend(
                         replace(item, index=item.index + len(all_corrected))
                         for item in batch_result.correction_failures
@@ -1131,6 +1184,8 @@ class Corrector:
             total_corrected=total_corrected,
             total_failed=total_failed,
             correction_failures=all_failures,
+            spelling_audit=audit,
+            repeat_checks=checks,
             echo_folds=merged.echo_folds,
         )
 

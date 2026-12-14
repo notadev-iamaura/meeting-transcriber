@@ -39,6 +39,21 @@ _ENGLISH_AUXILIARY = re.compile(
 )
 
 
+DECISION_FIELDS = r"방식|기준|대상|지역|수단|정책|채널|플랫폼|모델"
+
+
+def change_history_topic(query: str) -> str | None:
+    """일정이나 결정의 변경 이력을 직접 물었을 때 대상 업무를 돌려준다."""
+    match = re.fullmatch(
+        rf"(?:(.{{2,90}}?)\s+(?:일정|결정)|(.{{2,90}}?\s+(?:{DECISION_FIELDS})))"
+        r"(?:이|가|은|는|을|를)?\s*"
+        r"(?:어떻게\s*(?:바뀌었|바뀌|변경됐|변경되었)(?:어|지|나요|는지\s*알려줘)|"
+        r"변경\s*(?:내역|이력|기록)(?:을)?(?:\s*(?:보여줘|알려줘|정리해줘))?)[.?!？]*",
+        query.strip(),
+    )
+    return (match[1] or match[2]).strip() if match else None
+
+
 def meeting_lookup_topic(query: str) -> str | None:
     """회의 탐색 요청이나 독립 명사구에서 주제만 가져오고 일반 질문은 보존한다."""
     text = unicodedata.normalize("NFC", query).strip()
@@ -62,6 +77,7 @@ def meeting_lookup_topic(query: str) -> str | None:
         r"(?:위키|wiki)(?:에서|의|만|에\s)|(?:위키|wiki)\s*(?:문서|페이지)에서", text, re.I
     ):
         return None
+    text = change_history_topic(text) or text
     english_lookup = _ENGLISH_MEETING_LOOKUP.fullmatch(text)
     explicit = re.match(
         r"^(?P<topic>.+?)\s*"
