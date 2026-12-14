@@ -108,6 +108,9 @@
             self._allUtterances = [];
             self._micEchoCandidates = {};
             self._micEchoNumberDisagreements = {};
+            self._listeningRequests = {};
+            self._listened = new Set();
+            self._lastReviewIndex = -1;
             self._foldMicEchoes = false;
             self._vocabularyReviews = new Map();
             self._currentQuery = "";
@@ -261,6 +264,10 @@
                 '    <span>상대 발화와 시각·내용이 겹치는 내 마이크 발화</span>',
                 '    <button type="button" class="viewer-action-btn" id="viewerMicEchoToggle" aria-controls="viewerTimeline"></button>',
                 '  </div>',
+                '  <div class="listen-queue" id="viewerListeningQueue" hidden>',
+                '    <span role="status"></span>',
+                '    <button type="button" class="viewer-action-btn" aria-controls="viewerTimeline">다음 문장 듣기</button>',
+                '  </div>',
                 '  <div class="timeline" id="viewerTimeline"></div>',
 
                 // 스켈레톤 로딩 (mockup §3.3 — 라인형 × 5, sr-only 텍스트 "전사 불러오는 중…")
@@ -353,6 +360,7 @@
                 logTable: document.getElementById("viewerLogTable"),
                 tabNav: document.getElementById("viewerTabNav"),
                 timeline: document.getElementById("viewerTimeline"),
+                listeningQueue: document.getElementById("viewerListeningQueue"),
                 micEchoReview: document.getElementById("viewerMicEchoReview"),
                 micFolds: document.getElementById("viewerMicFolds"),
                 micEchoToggle: document.getElementById("viewerMicEchoToggle"),
@@ -500,6 +508,12 @@
                 };
                 btn.addEventListener("keydown", onTabKeydown);
                 self._listeners.push({ el: btn, type: "keydown", fn: onTabKeydown });
+            });
+
+            els.listeningQueue.querySelector("button").addEventListener("click", function () {
+                var indices = Object.keys(self._listeningRequests).map(Number);
+                var next = indices.find(function (i) { return i > self._lastReviewIndex; });
+                if (indices.length) self._openReview(next === undefined ? indices[0] : next);
             });
 
             var onEchoToggle = function () {
@@ -1109,6 +1123,43 @@
             else row.querySelector(".utterance-header").prepend(name);
         };
 
+        ViewerView.prototype._renderListeningQueue = function () {
+            var panel = this._els.listeningQueue;
+            var count = Object.keys(this._listeningRequests).length;
+            panel.hidden = !this._canEditTranscript() || this._lastMeetingData.audio_expired_at ||
+                (!count && !this._listened.size);
+            panel.querySelector("span").textContent = (count
+                ? "원음 확인 " + count + "곳 · 듣고 정확한 표현을 적어 주세요."
+                : "확인 요청을 모두 처리했어요.") +
+                (this._listened.size ? "  " + this._listened.size + "곳 확인 완료" : "");
+            panel.querySelector("button").hidden = !count;
+        };
+
+        ViewerView.prototype._openReview = function (index) {
+            var row = this._els.timeline.children[index];
+            if (!row || !this._canEditTranscript()) return;
+            var editor = this._els.timeline.querySelector(".utterance-textarea");
+            if (editor && !row.contains(editor)) {
+                var current = editor.closest(".utterance-text");
+                if (editor.readOnly || meetingDrafts(this._meetingId).has(current.dataset.draftKey)) {
+                    var note = current.querySelector(".utterance-edit-error");
+                    note.textContent = "편집 중인 문장을 저장하거나 취소한 뒤 다음 문장으로 이동해 주세요.";
+                    note.hidden = false;
+                    editor.focus();
+                    return;
+                }
+                // 듣기만 하고 넘기는 문장은 검수 횟수에 포함하지 않는다.
+                this._renderTimeline(this._allUtterances, this._currentQuery);
+                row = this._els.timeline.children[index];
+                editor = null;
+            }
+            this._lastReviewIndex = index;
+            if (!editor) this._beginEditUtterance(index, row.querySelector(".utterance-text"));
+            row.scrollIntoView({block: "center"});
+            var play = row.querySelector(".listen-again");
+            if (play) play.click();
+        };
+
         /**
          * 전사문 발화 목록을 타임라인으로 렌더링한다.
          * @param {Array} utterances - 발화 목록
@@ -1122,6 +1173,7 @@
                 self._stopUtterancePlayback();
             }
             els.timeline.innerHTML = "";
+            self._renderListeningQueue();
             var matchCount = 0;
             var draftRows = new Map();
             var drafts = meetingDrafts(self._meetingId);
@@ -1157,6 +1209,22 @@
 
                 header.appendChild(timeEl);
                 if (!self._lastMeetingData || !self._lastMeetingData.audio_expired_at) header.appendChild(playBtn);
+                if (self._canEditTranscript() && !self._lastMeetingData.audio_expired_at) {
+                    if (self._listeningRequests[utteranceIndex]) {
+                        var check = document.createElement("button");
+                        check.type = "button";
+                        check.className = "listen-request";
+                        check.textContent = "듣고 확인";
+                        check.title = self._listeningRequests[utteranceIndex];
+                        check.addEventListener("click", function () { self._openReview(utteranceIndex); });
+                        header.appendChild(check);
+                    } else if (self._listened.has(utteranceIndex)) {
+                        var badge = document.createElement("span");
+                        badge.className = "listen-done";
+                        badge.textContent = "원음 확인함";
+                        header.appendChild(badge);
+                    }
+                }
                 var numberMatch = self._micEchoNumberDisagreements[utteranceIndex];
                 var reviewNumbers = Number.isInteger(numberMatch);
                 var remoteIndex = reviewNumbers ? numberMatch : self._micEchoCandidates[utteranceIndex];
@@ -1283,14 +1351,14 @@
         };
 
         /** 같은 시각·같은 버튼을 다시 선택하면 정지한다. */
-        ViewerView.prototype._toggleInterval = function (start, end, el, btn, track) {
+        ViewerView.prototype._toggleInterval = function (start, end, el, btn, track, onHeard) {
             if (this._playingInterval && this._playingInterval.btn === btn) {
                 this._stopUtterancePlayback();
                 return;
             }
             if (!Number.isFinite(start) || !Number.isFinite(end) || !(end > start)) return;
             this._playInterval({ start: Math.max(0, start), end: end, el: el, btn: btn,
-                track: track, label: btn.getAttribute("aria-label"), caption: btn.textContent });
+                track: track, label: btn.getAttribute("aria-label"), caption: btn.textContent, onHeard: onHeard });
         };
 
         /** 직접 녹음은 서버가 고른 구간 WAV, 일반 파일은 하나의 회의 음원에서 재생한다. */
@@ -1320,14 +1388,20 @@
                 stop();
                 errorBanner.show("이 구간을 재생할 수 없습니다. 음성 파일의 보관 상태를 확인해 주세요.");
             };
-            audio.addEventListener("ended", stop);
+            var finish = function () {
+                if (self._audioElement !== audio) return;
+                var expected = split ? interval.end - interval.start : interval.end;
+                if (interval.onHeard && audio.currentTime + 0.1 >= expected) interval.onHeard();
+                stop();
+            };
+            audio.addEventListener("ended", finish);
             audio.addEventListener("error", fail);
             if (!split) {
                 audio.addEventListener("loadedmetadata", function () {
                     if (self._audioElement === audio) audio.currentTime = interval.start;
                 }, { once: true });
                 audio.addEventListener("timeupdate", function () {
-                    if (audio.currentTime >= interval.end) stop();
+                    if (audio.currentTime >= interval.end) finish();
                 });
             }
             audio.src = url;
@@ -1392,6 +1466,21 @@
             textEl.classList.add("editing");
             textEl.innerHTML = "";
 
+            var utterance = self._allUtterances[index];
+            var revision = self._selfSpeakerRevision;
+            var reason = self._listeningRequests[index];
+            var canListen = !self._lastMeetingData.audio_expired_at && utterance.end > utterance.start;
+            if (canListen && reason) {
+                var prompt = document.createElement("div");
+                prompt.className = "listen-reason";
+                prompt.textContent = reason + " 원음을 듣고 발화 그대로 적어 주세요.";
+                if (utterance.original_text && utterance.original_text !== originalText) {
+                    var source = document.createElement("div");
+                    source.textContent = "처음 인식한 문장 · " + utterance.original_text;
+                    prompt.appendChild(source);
+                }
+                textEl.appendChild(prompt);
+            }
             var textarea = document.createElement("textarea");
             textarea.className = "utterance-textarea";
             textarea.setAttribute("aria-label", "발화 편집");
@@ -1412,6 +1501,34 @@
             saveBtn.textContent = "저장";
             actions.appendChild(cancelBtn);
             actions.appendChild(saveBtn);
+            var verify = document.createElement("button");
+            verify.type = "button";
+            verify.className = "btn-icon btn-icon-primary";
+            verify.disabled = true;
+            var replay = document.createElement("button");
+            replay.type = "button";
+            replay.className = "btn-icon listen-again";
+            replay.textContent = "원음 듣기";
+            var heard = false;
+            function updateVerify() {
+                verify.textContent = textarea.value === originalText ? "이대로 확인" : "들은 대로 확정";
+                verify.disabled = !heard || !textarea.value.trim() || saveBtn.disabled;
+                verify.title = heard ? "원음을 확인한 문장으로 기록합니다." : "원음을 끝까지 들으면 확인할 수 있어요.";
+            }
+            if (canListen) {
+                updateVerify();
+                replay.addEventListener("click", function () {
+                    self._toggleInterval(utterance.start, utterance.end, textEl.closest(".utterance"), replay, null, function () {
+                        heard = true;
+                        updateVerify();
+                    });
+                });
+                textarea.addEventListener("input", updateVerify);
+                actions.prepend(replay);
+                actions.appendChild(verify);
+                saveBtn.title = "전사문만 저장합니다. 원음 확인으로 기록하지 않아요.";
+                if (reason) saveBtn.classList.remove("btn-icon-primary");
+            }
             textEl.appendChild(actions);
             var draftStatus = document.createElement("span");
             draftStatus.className = "summary-draft-status";
@@ -1454,6 +1571,7 @@
             }
             function markSaving() {
                 saveBtn.disabled = cancelBtn.disabled = textarea.readOnly = true;
+                replay.disabled = verify.disabled = true;
                 saveBtn.textContent = "저장 중…";
                 saveError.hidden = true;
             }
@@ -1466,15 +1584,18 @@
                 if (row && !self._destroyed) row.querySelector(".utterance-text").focus({preventScroll: true});
             };
             cancelBtn.addEventListener("click", restore);
-            saveBtn.addEventListener("click", function () {
+            verify.addEventListener("click", function () { save(true); });
+            saveBtn.addEventListener("click", function () { save(false); });
+            function save(listened) {
                 if (saveBtn.disabled || transcriptSaves.has(id)) return;
+                if (listened && (!heard || verify.disabled)) return;
                 var next = textarea.value;
-                if (next === originalText) {
+                if (next === originalText && !listened) {
                     restore();
                     return;
                 }
                 markSaving();
-                var request = self._saveTranscript(index, originalText, next).then(function (data) {
+                var request = self._saveTranscript(index, originalText, next, listened ? revision : null).then(function (data) {
                     persistUtteranceDraft(id, key, null);
                     return data;
                 }).catch(function (err) {
@@ -1504,13 +1625,18 @@
                     self._applyTranscriptResponse(data, {force: true, silent: true});
                     var savedRow = self._els.timeline.children[index];
                     if (!savedRow) return;
-                    if (data.vocabulary_suggestions && data.vocabulary_suggestions.length) {
+                    if (listened) {
+                        if (savedRow.querySelector(".utterance-textarea")) {
+                            self._renderTimeline(self._allUtterances, self._currentQuery);
+                        }
+                        if (returnFocus) self._els.timeline.children[index].querySelector(".utterance-text").focus({preventScroll: true});
+                    } else if (data.vocabulary_suggestions && data.vocabulary_suggestions.length) {
                         self._showVocabularyReview(index, savedRow, data.vocabulary_suggestions, returnFocus);
                     } else if (returnFocus) {
                         savedRow.querySelector(".utterance-text").focus({preventScroll: true});
                     }
                 });
-            });
+            }
             textarea.addEventListener("keydown", function (e) {
                 if (e.isComposing) return;
                 if (e.key === "Escape") {
@@ -1531,7 +1657,7 @@
         /**
          * 편집을 시작했을 때의 문장과 새 문장을 보낸다. 저장 전까지 화면의 원문은 유지한다.
          */
-        ViewerView.prototype._saveTranscript = async function (index, before, after) {
+        ViewerView.prototype._saveTranscript = async function (index, before, after, listenedRevision) {
             if (!this._canEditTranscript()) throw new Error("처리 중이거나 읽기 전용인 전사문은 수정할 수 없습니다.");
             var utterances = this._allUtterances.map(function (u, i) {
                 return {
@@ -1545,7 +1671,10 @@
             });
             return App.apiRequest("/meetings/" + encodeURIComponent(this._meetingId) + "/transcript", {
                 method: "PUT", headers: {"Content-Type": "application/json"},
-                body: JSON.stringify({utterances: utterances, vocabulary_edit: {utterance_index: index, before_text: before}}),
+                body: JSON.stringify({utterances: utterances, vocabulary_edit: {
+                    utterance_index: index, before_text: before,
+                    listened: Boolean(listenedRevision), expected_revision: listenedRevision || null
+                }}),
             });
         };
 
@@ -1913,8 +2042,10 @@
                 els.metaFile.innerHTML = Icons.mic + ' <span>' + App.escapeHtml(audioLabel) + '</span>';
                 if (data.audio_expired_at) {
                     self._renderMicTranscription();
-                    els.timeline.querySelectorAll(".utterance-play-btn").forEach(function (btn) { btn.remove(); });
+                    self._stopUtterancePlayback();
+                    els.timeline.querySelectorAll(".utterance-play-btn, .listen-request, .listen-again").forEach(function (btn) { btn.remove(); });
                 }
+                self._renderListeningQueue();
                 if (data.stt_provider) {
                     var processingLocation = data.stt_provider === "openai"
                         ? "OpenAI 서버"
@@ -3764,7 +3895,7 @@
             var candidates = data.mic_echo_candidates || {};
             var numberDisagreements = data.mic_echo_number_disagreements || {};
             var signature = self._buildTranscriptSignature(stage, readonly, utterances)
-                + JSON.stringify([candidates, numberDisagreements, data.echo_folds]);
+                + JSON.stringify([candidates, numberDisagreements, data.echo_folds, data.listening_requests, data.listened]);
             var speakerSignature = JSON.stringify([
                 data.self_speaker_revision, data.self_speaker_id, data.self_speaker_source, data.can_set_self_speaker
             ]);
@@ -3780,6 +3911,8 @@
 
             self._transcriptSourceStage = stage;
             self._micEchoCandidates = candidates;
+            self._listeningRequests = data.listening_requests || {};
+            self._listened = new Set(data.listened || []);
             self._renderMicFolds(data.echo_folds || []);
             self._micEchoNumberDisagreements = numberDisagreements;
             self._transcriptReadonly = readonly;

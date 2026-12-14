@@ -27,7 +27,8 @@ from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Literal
 
 from config import AppConfig, ChatConfig, get_config
-from core.chat_scope import ChatSourceScope, meeting_lookup_topic
+from core.chat_scope import ChatSourceScope, change_history_topic, meeting_lookup_topic
+from core.correction_memory import Spellings
 from core.llm_backend import (
     LLMBackend,
     LLMConnectionError,
@@ -83,7 +84,7 @@ from search.source_query import (
     resolve_source_scope,
     topic_context_results,
 )
-from search.topic_brief import FACETS, MeetingBrief, _grounded_fact, _planned_time
+from search.topic_brief import FACETS, MeetingBrief, TopicFact, _grounded_fact, _planned_time
 from search.topic_minutes import TopicMinutes, topic_minutes
 from search.topic_passages import PASSAGE_PROMPT, passage_payload, read_passage_brief
 
@@ -471,8 +472,13 @@ def _render_topic_briefs(
     topic: str,
     briefs: list[tuple[list[SearchResult], MeetingBrief]],
     notes_by_meeting: dict[str, TopicMinutes] | None = None,
+    *,
+    history_only: bool = False,
+    spelling: Spellings = (),
 ) -> tuple[str, list[ChatReference]]:
     """회의마다 주제 근거·결정·후속 작업·일정을 나누고 실제 표시 순서대로 번호를 붙인다."""
+    from search.topic_updates import cross_meeting_updates
+
     sections: list[str] = []
     references: list[ChatReference] = []
     indices: dict[tuple[str, int | str, str], int] = {}
@@ -484,6 +490,56 @@ def _render_topic_briefs(
             indices[key] = len(references)
         return f"[참조 {indices[key]}]"
 
+    updates = cross_meeting_updates(
+        topic,
+        [(parents[brief.anchor.parent_index].date, brief) for parents, brief in briefs],
+        spelling,
+    )
+    historical: dict[str, str] = {}
+    also = (
+        " · " + ", ".join(f"‘{escape_source_markdown(v)}’" for _, v in spelling) + " 표기도 검색"
+        if spelling
+        else ""
+    )
+    introduction = f"‘{escape_source_markdown(topic)}’ 관련 회의를 정리했습니다."
+    if updates:
+        sources = {b.anchor.meeting_id: _build_references(ps) for ps, b in briefs}
+        historical = {
+            old.row.meeting_id: "결정" if old.kind == "decision" else "일정" for old, _ in updates
+        }
+        kinds = "·".join(sorted(set(historical.values())))
+        changes = [f"검색된 회의의 {kinds} 변경 기록"]
+        timeline: dict[SourceCandidate, tuple[str, str]] = {}
+        for plan in (p for pair in updates for p in pair):
+            label = "변경" if plan.changed else "기존"
+            if plan.changed and not any(new == plan for _, new in updates):
+                label = "이전 경위 확인 필요"
+            if not plan.slot:
+                label = "취소"
+            timeline[plan.row] = plan.day.isoformat(), label
+        if history_only:
+            for parents, brief in briefs:
+                row = brief.anchor
+                timeline.setdefault(row, (parents[row.parent_index].date, "연결 확인 필요"))
+        for row in sorted(
+            timeline, key=lambda r: (timeline[r][0], r.meeting_id, r.source_index), reverse=True
+        ):
+            when, label = timeline[row]
+            marker = cite(row, sources[row.meeting_id])
+            changes.append(f"{when} · {label} · {escape_source_markdown(row.quote.text)} {marker}")
+        if history_only:
+            return f"‘{escape_source_markdown(topic)}’{also}\n\n" + "\n".join(changes), references
+        sections.append("\n".join(changes))
+    elif history_only:
+        introduction = f"‘{escape_source_markdown(topic)}’의 변경 전후를 연결할 근거가 부족해 관련 회의를 따로 표시합니다."
+        sections = []
+        for parents, brief in briefs:
+            row = brief.anchor
+            marker = cite(row, _build_references(parents))
+            sections.append(
+                f"{parents[row.parent_index].date} · 연결 확인 필요 · {escape_source_markdown(row.quote.text)} {marker}"
+            )
+        return introduction + also + "\n\n" + "\n".join(sections), references
     for parents, brief in briefs:
         parent_refs = _build_references(parents)
         parent = parents[brief.anchor.parent_index]
@@ -495,8 +551,10 @@ def _render_topic_briefs(
             if stamp
             else f"{parent.date} · {parent.meeting_id}"
         )
+        changed = historical.get(parent.meeting_id)
+        suffix = f" · 이후 {changed} 변경" if changed else ""
         lines = [
-            f"{escape_source_markdown(label)} 회의",
+            f"{escape_source_markdown(label)} 회의{suffix}",
             f"주제 발언 · {escape_source_markdown(brief.anchor.quote.text)} {cite(brief.anchor, parent_refs)}",
         ]
         notes = (notes_by_meeting or {}).get(parent.meeting_id)
@@ -541,9 +599,70 @@ def _render_topic_briefs(
             content = " ".join(parts) if parts else "이 항목을 뒷받침할 근거를 찾지 못했습니다."
             lines.append(f"• {heading} · {content}")
         sections.append("\n".join(lines))
-    return f"‘{escape_source_markdown(topic)}’ 관련 회의를 정리했습니다.\n\n" + "\n\n".join(
-        sections
-    ), references
+    return introduction + also + "\n\n" + "\n\n".join(sections), references
+
+
+def _topic_with_spellings(
+    config: AppConfig,
+    topic: str,
+    max_chars: int,
+    *,
+    allow_partial: bool,
+    history_only: bool = False,
+) -> tuple[
+    tuple[list[tuple[list[SearchResult], MeetingBrief]], dict[str, TopicMinutes], bool] | None,
+    Spellings,
+]:
+    """변경 이력은 직접 인용 가능한 발언으로, 일반 질문은 안건별 요약으로 처리한다."""
+    from core.correction_memory import alternate_topic, topic_spellings
+    from search.topic_evidence import history_evidence
+    from search.topic_minutes import _normalized, _present, _terms
+    from search.topic_updates import history_event
+
+    if history_only:
+        aliases = topic_spellings(config, topic)
+        events = []
+        for parents, turns in history_evidence(config, topic, aliases):
+            direct = [t for t in turns if history_event(topic, t, aliases)]
+            if not direct:
+                continue
+            current = set(build_source_candidates(config, parents))
+            for row in direct:
+                if row not in current:
+                    raise _SourceChangedError("안건 대조 중 전사문이 변경되었습니다.")
+                events.append((parents, MeetingBrief(row, {}, False)))
+        if events:
+            return (events, {}, False), aliases
+
+    primary = _minutes_fast_context(config, topic, max_chars, allow_partial=allow_partial)
+    alternate = alternate_topic(config, topic)
+    if not alternate:
+        return primary, ()
+    other, original, variant = alternate
+    extra = _minutes_fast_context(config, other, max_chars, allow_partial=allow_partial)
+    if not extra:
+        return primary, ()
+
+    def matches(brief: MeetingBrief, form: str, phrase: str) -> bool:
+        body = _normalized(brief.anchor.quote.text)
+        return _present(_normalized(form), body) and all(_present(t, body) for t in _terms(phrase))
+
+    rows, notes, limited = primary or ([], {}, False)
+    known = {b.anchor.meeting_id for _, b in rows if matches(b, original, topic)}
+    added = [
+        (ps, b)
+        for ps, b in extra[0]
+        if b.anchor.meeting_id not in known and matches(b, variant, other)
+    ]
+    if not added:
+        return primary, ()
+    merged = [(ps, b) for ps, b in rows if b.anchor.meeting_id in known]
+    merged_notes = {mid: doc for mid, doc in notes.items() if mid in known}
+    for ps, b in added:
+        merged.append((ps, b))
+        if b.anchor.meeting_id in extra[1]:
+            merged_notes[b.anchor.meeting_id] = extra[1][b.anchor.meeting_id]
+    return (merged, merged_notes, limited or extra[2]), ((original, variant),)
 
 
 def _minutes_fast_context(
@@ -553,6 +672,7 @@ def _minutes_fast_context(
     from search.topic_agenda import recorded_topic_context
     from search.topic_evidence import topic_evidence
     from search.topic_minutes import _normalized, _present, _terms
+    from search.topic_updates import update_kind
 
     terms = set(_terms(topic))
     # '도안에 대한 EMT팀 피드백 미팅'에서 조사와 질문 형식은 안건명이 아니다.
@@ -631,7 +751,7 @@ def _minutes_fast_context(
             # 안건 기록이 나머지 단어와 결정·후속·일정을 입증하면 바로 읽는다.
             if len(spoken) >= 2 and len(spoken) * 3 >= len(terms) * 2:
                 candidate = recorded_topic_context(config, topic, parents, brief)
-                if candidate and candidate[1].facts:
+                if candidate and (candidate[1].facts or update_kind(topic, candidate[1].anchor)):
                     anchor_index = brief.anchor.source_index
                     local = set(spoken)
                     for fact in candidate[1].facts.values():
@@ -682,10 +802,15 @@ def _verify_topic_brief(
     notes: TopicMinutes | None,
 ) -> tuple[MeetingBrief, TopicMinutes | None]:
     """답변 직전에 발언이 같은 청크·원문·화자·시각에 여전히 존재하는지 확인한다."""
-    from search.topic_updates import reconcile_plan_updates
+    from search.topic_updates import reconcile_plan_updates, update_kind
 
     rows = build_source_candidates(config, parents)
     brief, notes = reconcile_plan_updates(topic, brief, notes, rows)
+    if kind := update_kind(topic, brief.anchor):
+        facts = dict(brief.facts)
+        for key in {kind, "decision"}:
+            facts.setdefault(key, TopicFact(brief.anchor.quote.text, (brief.anchor,)))
+        brief = replace(brief, facts=facts)
     current = {
         (t.parent_index, t.source_index, t.meeting_id, t.quote, t.display_speaker) for t in rows
     }
@@ -1579,14 +1704,25 @@ class ChatEngine:
                 ResourceGuard(self._config).check_llm_capacity
             )
             low_memory = not available or warning is not None
-            fast = await asyncio.to_thread(
-                _minutes_fast_context, self._config, topic, max_chars, allow_partial=low_memory
+            fast, spelling = await asyncio.to_thread(
+                _topic_with_spellings,
+                self._config,
+                topic,
+                max_chars,
+                allow_partial=low_memory,
+                history_only=bool(change_history_topic(query)),
             )
             if fast is not None:
                 if epoch != self._transcript_epoch:
                     raise _SourceChangedError("주제 확인 중 전사문이 변경되었습니다.")
                 briefs, fast_notes, limited = fast
-                answer, refs = _render_topic_briefs(topic, briefs, fast_notes)
+                answer, refs = _render_topic_briefs(
+                    topic,
+                    briefs,
+                    fast_notes,
+                    history_only=bool(change_history_topic(query)),
+                    spelling=spelling,
+                )
                 if limited:
                     answer += "\n\n가용 메모리가 적어 전사문과 회의록에서 직접 확인한 내용까지 표시했습니다."
                 if store_history:
@@ -1793,7 +1929,9 @@ class ChatEngine:
                     grounding_status="no_results",
                     repair_actions=["clear_filters", "reindex"],
                 )
-            answer, references = _render_topic_briefs(topic, briefs, current_notes)
+            answer, references = _render_topic_briefs(
+                topic, briefs, current_notes, history_only=bool(change_history_topic(query))
+            )
             if store_history:
                 self.get_session(session_id).add_exchange(query, answer)
             return ChatResponse(

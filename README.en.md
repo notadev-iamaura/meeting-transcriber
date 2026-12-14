@@ -34,6 +34,23 @@ Plain transcripts are hard to reuse. Summaries help, but they often lose the cha
 
 Recap started from a Korean-heavy meeting workflow, but the broader problem is language-independent: private meetings need a durable memory layer, not just raw transcripts.
 
+## Reviewing changes across meetings
+
+In a completed transcript, choose **듣고 확인** to hear a flagged utterance.
+Type the words you heard and choose **들은 대로 확정**, or confirm the current text with
+**이대로 확인**. A regular save does not count as listening. After one confirmed correction,
+Recap can flag the same expression in the next meeting.
+
+In **Settings → Vocabulary**, approve recurring spellings as hints. With audio confirmation
+in at least two distinct meetings, you can opt into exact substitution during local
+correction. An optional project keyword limits this to utterances containing that keyword.
+Reverting the correction after listening suspends the rule. The existing nightly job
+counts reviewed changes that helped or hurt. See the [paired evaluation](docs/BENCHMARK.md#meeting-memory-eval).
+In **Chat → All meetings**, a Korean topic lookup can search both spellings and link
+explicit schedule changes, cancellations or changes of choice to earlier decisions. Citations keep the
+original wording and timestamps. You can revoke approval at any time.
+This works with Decision Wiki disabled and does not retrain the speech model.
+
 ## Features
 
 - **Recording and transcription**: local Cohere Transcribe 2 BF16 by default on Apple Silicon. Whisper large-v3-turbo remains available under Settings → Local speech recognition. Both engines use word timestamps to split speaker turns. Older transcripts keep their segment-level alignment. External processing requires explicit consent for OpenAI `gpt-4o-transcribe-diarize`.

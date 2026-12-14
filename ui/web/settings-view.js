@@ -2676,6 +2676,7 @@
             self._listeners = [];
             self._terms = [];
             self._filterQuery = "";
+            self._memoryVersion = 0;
             self._editingId = null;
             self._render();
             self._bind();
@@ -2685,6 +2686,15 @@
         VocabularySettingsPanel.prototype._render = function () {
             this._host.innerHTML = [
                 '<div class="settings-content vocabulary-panel">',
+                '  <section class="settings-section spelling-memory" id="spellingMemory" aria-labelledby="spellingTitle">',
+                '    <div class="vocab-header">',
+                '      <h3 class="settings-section-title" id="spellingTitle">여러 회의에서 반복된 표기</h3>',
+                '      <button type="button" class="btn-icon" id="spellingRefresh">새로고침</button>',
+                '    </div>',
+                '    <p class="vocab-desc" id="spellingGuide"></p>',
+                '    <p class="vocab-note" role="status" id="spellingStatus">표기를 확인하고 있어요.</p>',
+                '    <div class="vocab-list" id="spellingList"></div>',
+                '  </section>',
                 '  <section class="settings-section">',
                 '    <div class="vocab-header">',
                 '      <div>',
@@ -2727,6 +2737,11 @@
 
             this._els = {
                 addBtn: document.getElementById("vocabAddBtn"),
+                memory: document.getElementById("spellingMemory"),
+                guide: document.getElementById("spellingGuide"),
+                status: document.getElementById("spellingStatus"),
+                refresh: document.getElementById("spellingRefresh"),
+                patterns: document.getElementById("spellingList"),
                 search: document.getElementById("vocabSearch"),
                 count: document.getElementById("vocabCount"),
                 list: document.getElementById("vocabList"),
@@ -2748,6 +2763,10 @@
             var onAdd = function () { self._openModal(null); };
             els.addBtn.addEventListener("click", onAdd);
             self._listeners.push({ el: els.addBtn, type: "click", fn: onAdd });
+
+            var refresh = function () { self._loadMemory(); };
+            els.refresh.addEventListener("click", refresh);
+            self._listeners.push({ el: els.refresh, type: "click", fn: refresh });
 
             var onSearch = function () {
                 self._filterQuery = els.search.value.trim().toLowerCase();
@@ -2801,6 +2820,7 @@
 
         VocabularySettingsPanel.prototype._load = async function () {
             var self = this;
+            self._loadMemory();
             try {
                 var data = await App.apiRequest("/vocabulary");
                 self._terms = data.terms || [];
@@ -2808,6 +2828,134 @@
             } catch (err) {
                 errorBanner.show("용어집 불러오기 실패: " + (err.message || err));
             }
+        };
+
+        VocabularySettingsPanel.prototype._loadMemory = async function (notice, focusKey) {
+            var self = this, els = self._els;
+            var version = ++self._memoryVersion;
+            els.refresh.disabled = true;
+            try {
+                var data = await App.apiRequest("/vocabulary/memory");
+                if (version !== self._memoryVersion) return;
+                els.memory.hidden = !data.enabled;
+                if (!data.enabled) return;
+                els.guide.textContent = "승인하면 다음 교정에 참고하고 전체 회의 채팅에서 두 표기를 함께 찾아요. 서로 다른 회의 " + data.min_meetings + "건에서 원음을 듣고 확인하면 정확히 일치하는 표기를 자동으로 바꾸도록 선택할 수 있어요.";
+                if (data.nightly) {
+                    var n = data.nightly;
+                    els.guide.textContent += " " + n.date + " 야간 복기 · 검토 대기 " + n.pending + "개 · 보류 " + n.held + "개.";
+                    if (n.improved + n.regressed + n.neither) {
+                        els.guide.textContent += " 원음을 확인한 문장 중 자동 적용 후에만 일치 " + n.improved +
+                            "건 · 적용 전에만 일치 " + n.regressed + "건 · 둘 다 불일치 " + n.neither + "건.";
+                    }
+                }
+                els.patterns.replaceChildren();
+                var hidden = document.createElement("details");
+                var summary = document.createElement("summary");
+                hidden.appendChild(summary);
+                var hiddenCount = 0, active = 0, reviewable = 0;
+                var focused;
+                data.items.forEach(function (item) {
+                    var row = self._memoryRow(item, data.min_meetings);
+                    if (item.status === "active") active++;
+                    if (item.status === "review") reviewable++;
+                    if (item.status === "dismissed") {
+                        hiddenCount++;
+                        hidden.appendChild(row);
+                    } else {
+                        els.patterns.appendChild(row);
+                    }
+                    if (item.key === focusKey) focused = item.status === "dismissed" ? summary : row;
+                });
+                if (hiddenCount) {
+                    summary.textContent = "숨긴 표기 " + hiddenCount + "개";
+                    els.patterns.appendChild(hidden);
+                }
+                els.status.textContent = (notice ? notice + " " : "") + (data.items.length
+                    ? "검토 대기 " + reviewable + "개 · 교정에 사용 중 " + active + "개"
+                    : "아직 반복된 표기가 없어요.");
+                if (focusKey) {
+                    els.refresh.disabled = false;
+                    (focused || els.refresh).focus();
+                }
+            } catch (err) {
+                if (version !== self._memoryVersion) return;
+                els.patterns.replaceChildren();
+                els.status.textContent = "표기를 불러오지 못했어요. " + err.message;
+            } finally {
+                if (version === self._memoryVersion) els.refresh.disabled = false;
+            }
+        };
+
+        VocabularySettingsPanel.prototype._memoryRow = function (item, threshold) {
+            var self = this;
+            var row = document.createElement("div");
+            row.className = "vocab-card";
+            row.tabIndex = -1;
+            var label = {
+                review: "검토 대기", active: "교정에 사용 중", dismissed: "숨김",
+                conflict: "다른 표기도 있어 사용 보류", manual: "직접 등록한 용어 우선",
+                insufficient: "근거가 줄어 사용 보류", reverted: "원음 확인 후 되돌린 표기 · 사용 보류"
+            }[item.status];
+            if (item.automatic && item.status === "active") {
+                label = item.scope ? "‘" + item.scope + "’가 있는 문장에서 자동 적용" : "일치하는 표기에 자동 적용";
+            }
+            row.innerHTML = '<div class="vocab-card-main"><div class="vocab-term"></div>' +
+                '<details><summary></summary></details></div><div class="vocab-card-actions"></div>';
+            var pair = item.alias + " → " + item.term;
+            row.querySelector(".vocab-term").textContent = pair;
+            var details = row.querySelector("details");
+            details.querySelector("summary").textContent = label + " · 원음 확인 " + item.listened + "건 · 회의 " + item.sources.length + "건 보기";
+            item.sources.forEach(function (source) {
+                var link = document.createElement("a");
+                var path = "/app/viewer/" + encodeURIComponent(source.meeting_id) + "?t=" + encodeURIComponent(source.start);
+                var time = Math.floor(source.start);
+                link.href = path;
+                link.textContent = source.meeting_id.replace(/^meeting_(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})\d{2}.*$/, "$1.$2.$3 $4:$5") +
+                    " · " + Math.floor(time / 60) + ":" + String(time % 60).padStart(2, "0") +
+                    (source.listened ? " · 원음 확인함" : " · 원음 확인 전");
+                link.addEventListener("click", function (event) {
+                    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+                    event.preventDefault();
+                    Router.navigate(path);
+                });
+                details.appendChild(link);
+            });
+            var scope;
+            if (item.status === "review" && item.listened >= threshold) {
+                scope = document.createElement("input");
+                scope.type = "text";
+                scope.maxLength = 32;
+                scope.placeholder = "자동 적용할 프로젝트명 · 비우면 전체";
+                scope.setAttribute("aria-label", pair + " 자동 적용 범위");
+                row.querySelector(".vocab-card-main").appendChild(scope);
+            }
+            function action(name, title, message) {
+                var button = document.createElement("button");
+                button.type = "button";
+                button.className = name === "approve" ? "settings-save-btn" : "btn-icon";
+                button.textContent = title;
+                button.setAttribute("aria-label", pair + " " + title);
+                button.addEventListener("click", async function () {
+                    var els = self._els;
+                    els.patterns.querySelectorAll("button").forEach(function (b) { b.disabled = true; });
+                    els.refresh.disabled = true;
+                    var notice = message;
+                    try {
+                        await App.apiPost("/vocabulary/memory", {key: item.key, revision: item.revision, action: name,
+                            scope: name === "apply" ? scope.value.trim() : ""});
+                    } catch (err) {
+                        notice = "변경하지 못했어요. " + err.message;
+                    }
+                    if (els.memory.isConnected) self._loadMemory(notice, item.key);
+                });
+                row.querySelector(".vocab-card-actions").appendChild(button);
+            }
+            if (item.status === "review") action("approve", "승인", "교정과 안건 검색에 반영했어요.");
+            if (scope) action("apply", "자동 적용", "다음 회의부터 확인한 표기를 적용해요.");
+            if (item.approved) action("pause", "승인 취소", "교정과 안건 검색에서 제외했어요.");
+            else if (item.status === "dismissed") action("restore", "다시 검토", "검토 목록에 복원했어요.");
+            else action("dismiss", "숨기기", "표기를 숨겼어요.");
+            return row;
         };
 
         VocabularySettingsPanel.prototype._renderList = function () {
@@ -2959,6 +3107,7 @@
         };
 
         VocabularySettingsPanel.prototype.destroy = function () {
+            this._memoryVersion++;
             this._listeners.forEach(function (e) {
                 e.el.removeEventListener(e.type, e.fn);
             });

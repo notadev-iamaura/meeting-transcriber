@@ -6,9 +6,12 @@ import asyncio
 import logging
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from api.dependencies import get_config
+from api.routers.transcription_models import require_loopback_server
+from core import correction_memory
 from core import user_settings as _user_settings
 from core.user_settings import (
     PromptEntry,
@@ -118,6 +121,15 @@ class VocabularyCorrectionsResponse(BaseModel):
 
     added: int
     existing: int
+
+
+class SpellingReview(BaseModel):
+    """화면에서 확인한 후보와 근거 버전만 서버에 전달한다."""
+
+    key: str = Field(pattern=r"^[a-f0-9]{64}$")
+    revision: str = Field(pattern=r"^[a-f0-9]{64}$")
+    action: correction_memory.ReviewAction
+    scope: str = Field(default="", max_length=32)
 
 
 # --- 변환 헬퍼 ---
@@ -237,6 +249,63 @@ async def reset_prompts() -> PromptsResponse:
 
 
 # --- 용어집 엔드포인트 ---
+
+
+@router.get("/vocabulary/memory")
+async def get_spelling_memory(request: Request) -> dict[str, Any]:
+    """반복 표기와 현재 전사의 원문 이동 위치를 로컬 화면에 반환한다."""
+    config = get_config(request)
+    require_loopback_server(config, request, feature_label="반복 표기 검토")
+    try:
+        items = await asyncio.to_thread(correction_memory.patterns, config)
+    except (OSError, ValueError, UserSettingsError) as exc:
+        raise HTTPException(503, "반복 표기를 확인할 수 없습니다.") from exc
+    return {
+        "enabled": config.correction_memory.enabled,
+        "min_meetings": config.correction_memory.min_meetings,
+        "nightly": await asyncio.to_thread(correction_memory.last_nightly_review, config)
+        if config.correction_memory.enabled
+        else None,
+        "items": [
+            {
+                "key": item.key,
+                "revision": item.revision,
+                "alias": item.alias,
+                "term": item.term,
+                "status": item.status,
+                "approved": item.approved,
+                "automatic": item.automatic,
+                "scope": item.scope,
+                "listened": sum(e.listened for e in item.examples),
+                "sources": [
+                    {"meeting_id": e.meeting_id, "start": e.start, "listened": e.listened}
+                    for e in item.examples
+                ],
+            }
+            for item in items
+        ],
+    }
+
+
+@router.post("/vocabulary/memory")
+async def review_spelling(request: Request, body: SpellingReview) -> dict[str, bool]:
+    """검토 중 전사 편집·삭제 또는 다른 창에서의 승인이 있으면 재검토를 요청한다."""
+    config = get_config(request)
+    require_loopback_server(config, request, feature_label="반복 표기 검토")
+    try:
+        await asyncio.to_thread(
+            correction_memory.review,
+            config,
+            body.key,
+            body.revision,
+            body.action,
+            body.scope.strip(),
+        )
+    except correction_memory.ReviewChangedError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except (OSError, ValueError, UserSettingsError) as exc:
+        raise HTTPException(503, "반복 표기 검토 결과를 저장할 수 없습니다.") from exc
+    return {"saved": True}
 
 
 @router.post("/vocabulary/corrections", response_model=VocabularyCorrectionsResponse)

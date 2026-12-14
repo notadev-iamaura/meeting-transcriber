@@ -2524,7 +2524,7 @@ class PipelineManager:
             return CorrectedResult.from_checkpoint(checkpoint_path)
 
         corrector = Corrector(self._config, self._model_manager)
-        result = await corrector.correct(merged_result)
+        result = await corrector.correct(merged_result, meeting_id=checkpoint_path.parent.name)
 
         # 체크포인트 저장
         if self._checkpoint_enabled:

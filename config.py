@@ -608,6 +608,15 @@ class SearchConfig(BaseModel):
     fts_tokenizer: str = "unicode61"
 
 
+class CorrectionMemoryConfig(BaseModel):
+    """여러 회의에서 반복된 표기 차이의 검토와 승인된 교정 힌트 예산."""
+
+    enabled: bool = True
+    min_meetings: int = Field(default=2, ge=2, le=50, strict=True)
+    max_hints_per_batch: int = Field(default=8, ge=1, le=30, strict=True)
+    review_logprob: float = Field(default=-1.0, ge=-10.0, lt=0)
+
+
 class ChatConfig(BaseModel):
     """AI Chat 설정"""
 
@@ -618,6 +627,7 @@ class ChatConfig(BaseModel):
     source_neighbor_window: int = Field(default=1, ge=0, le=2)
     source_coverage_passes: int = Field(default=1, ge=0, le=1, strict=True)
     source_focus_max_calls: int = Field(default=4, ge=1, le=4, strict=True)
+    history_max_meetings: int = Field(default=24, ge=3, le=100, strict=True)
     source_focus_max_items: int = Field(default=3, ge=1, le=16, strict=True)
     system_prompt: str = (
         "당신은 회의 내용을 기반으로 질문에 답변하는 AI 어시스턴트입니다.\n"
@@ -1191,6 +1201,7 @@ class AppConfig(BaseModel):
     embedding: EmbeddingConfig = Field(default_factory=EmbeddingConfig)
     chunking: ChunkingConfig = Field(default_factory=ChunkingConfig)
     search: SearchConfig = Field(default_factory=SearchConfig)
+    correction_memory: CorrectionMemoryConfig = Field(default_factory=CorrectionMemoryConfig)
     chat: ChatConfig = Field(default_factory=ChatConfig)
     audio: AudioConfig = Field(default_factory=AudioConfig)
     pipeline: PipelineConfig = Field(default_factory=PipelineConfig)

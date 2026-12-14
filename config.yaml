@@ -97,6 +97,13 @@ search:
   top_k: 5                                   # 반환할 최상위 결과 수
   fts_tokenizer: "unicode61"                 # FTS5 토크나이저
 
+# === 여러 회의에서 반복된 표기 검토 ===
+correction_memory:
+  enabled: true             # 승인한 표현만 다음 회의의 로컬 교정에서 참고
+  min_meetings: 2           # 같은 회의의 반복 발언은 한 건으로 계산
+  max_hints_per_batch: 8    # 현재 발화에 등장한 표기만 전달
+  review_logprob: -1.0      # 평균 로그 확률이 제공된 구간에서 이 값 미만이면 원음 확인 요청
+
 # === Decision Wiki 설정 ===
 # wiki.enabled / root / dry_run 등은 코드 기본값(config.py WikiConfig) 사용.
 # 아래는 위키 검색(BM25) 후처리 다중신호 재랭킹 가중치 (Memorable Wiki C1).
@@ -144,6 +151,7 @@ chat:
   source_bound_answers: true                 # 사실 질문은 원문 번호만 선택해 인용으로 답변
   source_answer_max_items: 8                 # 연결 문맥을 포함한 최대 인용 발언 수
   source_context_max_chunks: 15              # 기존 검색과 보충 구간을 합한 전체 청크 상한
+  history_max_meetings: 24                  # 변경 이력 질문에 원문을 대조할 회의 수
   source_neighbor_window: 1                  # 같은 회의의 앞뒤 인접 청크 범위
   source_coverage_passes: 1                  # 복합 질문의 누락·형식 오류 추가 선택 횟수 (0 또는 1)
   system_prompt: |
