@@ -132,6 +132,13 @@ def _install_mocks(page: Page) -> None:
         )
 
     page.route("**/api/wiki/digest", _digest)
+    page.route("**/api/wiki/health", lambda route: route.fulfill(json={"status": "no_lint_yet"}))
+    page.route(
+        "**/api/system/resources",
+        lambda route: route.fulfill(
+            json={"ram_used_gb": 8, "ram_total_gb": 16, "cpu_percent": 25, "loaded_model": ""}
+        ),
+    )
     page.route("**/api/wiki/search?**", _search)
     page.route("**/api/wiki/search", _search)
 
@@ -164,14 +171,17 @@ def _open_wiki(page: Page, base_url: str) -> None:
     page.wait_for_selector("#wikiOverviewPanel", timeout=15000)
     # 현황 카드가 그려질 때까지 대기(빈 패널 캡처 방지).
     page.wait_for_selector(".wiki-status-badge, .wiki-empty-state", timeout=15000)
-    page.wait_for_timeout(200)
+    page.wait_for_selector("#wikiOverviewPanel .wiki-ov-item")
+    page.wait_for_function(
+        "() => document.querySelector('#wikiHealthLabel').textContent === '아직 점검 안 함' && document.querySelector('#grb-cpu-text').textContent === '25%'"
+    )
 
 
 def _capture_and_compare(page: Page, variant: str, *, max_diff_pixel_ratio: float = 0.005) -> None:
     """캡처해 baseline 과 비교(없으면 첫 캡처를 baseline 으로 저장)."""
     ACTUAL_DIR.mkdir(parents=True, exist_ok=True)
     actual = ACTUAL_DIR / f"wiki-{variant}.png"
-    page.screenshot(path=str(actual))
+    page.screenshot(path=str(actual), animations="disabled", caret="hide")
     baseline = BASELINES_DIR / f"wiki-{variant}.png"
     if not baseline.exists():
         snapshot.assert_visual_match(actual, baseline, max_diff_pixel_ratio=max_diff_pixel_ratio)
@@ -202,6 +212,9 @@ def test_W3_현황탭_light_mobile(browser: Browser, ui_bulk_base_url: str) -> N
     """현황 탭(light mobile ≤640px) — 반응형 단일 컬럼 baseline."""
     with _make_page(browser, width=390, height=844, color_scheme="light") as page:
         _open_wiki(page, ui_bulk_base_url)
+        badge = page.locator("#wikiHealthBadge").bounding_box()
+        home = page.locator("#globalHomeButton").bounding_box()
+        assert badge and home and badge["x"] + badge["width"] <= home["x"]
         _capture_and_compare(page, "overview-mobile")
 
 
@@ -213,5 +226,6 @@ def test_W4_검색카드_light_desktop(browser: Browser, ui_bulk_base_url: str) 
         page.wait_for_timeout(150)
         page.fill("#wikiSearchInput", "런칭")
         page.wait_for_selector(".wiki-result-card", timeout=5000)
-        page.wait_for_timeout(200)
+        assert page.locator(".wiki-result-card").count() == 2
+        assert page.locator(".wiki-preview-empty-title").inner_text() == "페이지를 선택하세요"
         _capture_and_compare(page, "search-cards-light")

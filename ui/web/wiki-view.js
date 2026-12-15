@@ -250,6 +250,7 @@
             self._activePagePath = null;    // 현재 선택된 페이지의 path
             self._searchTimer = null;        // 검색 debounce
             self._searchMode = false;        // 검색 결과 표시 중인지
+            self._searchRevision = 0;
             self._healthData = null;         // 헬스 응답 캐시
             self._destroyed = false;          // destroy 이후 async DOM write 방지
             self._activeTab = "overview";    // 현재 활성 탭 (overview | search)
@@ -969,12 +970,12 @@
                         self._renderTree(self._pages);
                     }
                     // 페이지가 0건이면 미리보기에 빈 상태 표시
-                    if (self._pages.length === 0 && !self._activePagePath) {
+                    if (!self._searchMode && self._pages.length === 0 && !self._activePagePath) {
                         self._renderEmptyWiki();
                     }
                 })
                 .catch(function (err) {
-                    if (self._destroyed || (err && err.name === "AbortError")) return;
+                    if (self._destroyed || self._searchMode || (err && err.name === "AbortError")) return;
                     self._els.tree.innerHTML =
                         '<div class="wiki-tree__empty">' +
                         App.escapeHtml("페이지 목록을 불러오지 못했습니다: " + (err.message || "알 수 없는 오류")) +
@@ -1134,6 +1135,7 @@
             if (ctrl) self._abortControllers.push(ctrl);
 
             self._searchMode = true;
+            var revision = ++self._searchRevision;
 
             var params = new URLSearchParams();
             params.set("q", q);
@@ -1154,12 +1156,13 @@
             )
                 .then(function (data) {
                     if (self._destroyed) return;
-                    if (!self._searchMode) return; // 이미 종료된 경우
+                    if (!self._searchMode || revision !== self._searchRevision) return;
                     var results = (data && data.results) || [];
                     self._renderSearchTree(results);
+                    if (!self._activePagePath) self._renderPreviewEmpty(results.length);
                 })
                 .catch(function (err) {
-                    if (self._destroyed || (err && err.name === "AbortError")) return;
+                    if (self._destroyed || revision !== self._searchRevision || (err && err.name === "AbortError")) return;
                     self._els.tree.innerHTML =
                         '<div class="wiki-tree__empty">' +
                         App.escapeHtml("검색에 실패했습니다: " + (err.message || "알 수 없는 오류")) +
@@ -1184,8 +1187,13 @@
          */
         WikiView.prototype._exitSearchMode = function () {
             this._searchMode = false;
+            this._searchRevision++;
             this._abortTransientRequests();
             this._renderTree(this._pages);
+            if (!this._activePagePath) {
+                if (this._pages.length) this._renderPreviewEmpty();
+                else this._renderEmptyWiki();
+            }
         };
 
         /**
@@ -1516,12 +1524,15 @@
         /**
          * 미리보기 영역에 "선택해주세요" 빈 상태를 렌더한다.
          */
-        WikiView.prototype._renderPreviewEmpty = function () {
+        WikiView.prototype._renderPreviewEmpty = function (count) {
+            var title = count === 0 ? "일치하는 페이지가 없습니다" : "페이지를 선택하세요";
+            var hint = count === 0 ? "검색어나 필터를 바꿔 보세요." :
+                (count ? "검색 결과에서 제목을 선택하면 본문과 근거를 확인할 수 있어요." :
+                    "목록에서 위키 페이지를 선택하면 본문이 표시됩니다.");
             this._els.preview.innerHTML = [
                 '<div class="wiki-preview-empty">',
-                '  <div class="wiki-preview-empty-icon">\uD83D\uDCD6</div>',
-                '  <h2 class="wiki-preview-empty-title">페이지를 선택하세요</h2>',
-                '  <p class="wiki-preview-empty-desc">왼쪽 트리에서 위키 페이지를 클릭하면 본문이 표시됩니다.</p>',
+                '  <h2 class="wiki-preview-empty-title">' + title + '</h2>',
+                '  <p class="wiki-preview-empty-desc">' + hint + '</p>',
                 "</div>",
             ].join("\n");
         };
