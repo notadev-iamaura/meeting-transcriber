@@ -228,6 +228,7 @@ def test_회의별_OpenAI선택은_실제_UI_API_SQLite를_관통한다(
         submit.click()
         expect(dialog).to_have_count(0)
         expect(page.locator("#viewerMetaTranscription")).to_contain_text("OpenAI 서버")
+        page.locator(".viewer-more-actions > summary").click()
         expect(page.get_by_role("button", name="✕ 전사 취소")).to_be_visible()
 
         assert requests == [

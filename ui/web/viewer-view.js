@@ -109,6 +109,8 @@
             self._micEchoCandidates = {};
             self._micEchoNumberDisagreements = {};
             self._listeningRequests = {};
+            self._heldCandidates = {};
+            self._decisionWarnings = [];
             self._listened = new Set();
             self._lastReviewIndex = -1;
             self._foldMicEchoes = false;
@@ -676,6 +678,7 @@
                             // _currentSummaryMd 가 올바르게 갱신된다.
                             els.summaryEmpty.style.display = "none";
                             if (els.summarizeBtn) els.summarizeBtn.style.display = "none";
+                            self._decisionWarnings = summary.decision_warnings || [];
                             self._showLoadedSummary(summary.markdown);
                             // 처리 로그도 갱신 (요약 단계 elapsed 가 추가됨)
                             self._loadPipelineLog();
@@ -1135,7 +1138,7 @@
             panel.querySelector("button").hidden = !count;
         };
 
-        ViewerView.prototype._openReview = function (index) {
+        ViewerView.prototype._openReview = function (index, playAudio) {
             var row = this._els.timeline.children[index];
             if (!row || !this._canEditTranscript()) return;
             var editor = this._els.timeline.querySelector(".utterance-textarea");
@@ -1154,10 +1157,41 @@
                 editor = null;
             }
             this._lastReviewIndex = index;
+            this._revealUtterance(row);
             if (!editor) this._beginEditUtterance(index, row.querySelector(".utterance-text"));
             row.scrollIntoView({block: "center"});
             var play = row.querySelector(".listen-again");
-            if (play) play.click();
+            if (play && playAudio !== false) play.click();
+        };
+
+        ViewerView.prototype._revealUtterance = function (row) {
+            if (this._foldMicEchoes && row.classList.contains("mic-echo-candidate")) {
+                this._foldMicEchoes = false;
+                this._syncMicEchoVisibility();
+            }
+        };
+
+        /** 같은 시각에 두 사람이 말한 경우에도 요약에서 지목한 발화만 연다. */
+        ViewerView.prototype._showDecision = function (warning, button) {
+            var row = this._els.timeline.children[warning.index];
+            var source = this._allUtterances[warning.index];
+            if (!row || !source || source.start !== warning.start || source.end !== warning.end ||
+                    source.speaker !== warning.speaker || source.text !== warning.text) {
+                button.textContent = "발화가 달라졌어요. 요약 새로고침";
+                button.onclick = this._loadSummary.bind(this);
+                return;
+            }
+            this._els.tabNav.querySelector('[data-tab="transcript"]').click();
+            if (this._canEditTranscript() && !this._lastMeetingData.audio_expired_at &&
+                    source.end > source.start && !this._listened.has(warning.index)) {
+                this._openReview(warning.index, false);
+                return;
+            }
+            this._revealUtterance(row);
+            row.classList.add("highlighted");
+            row.tabIndex = -1;
+            row.focus();
+            row.scrollIntoView({ block: "center" });
         };
 
         /**
@@ -1474,10 +1508,15 @@
                 var prompt = document.createElement("div");
                 prompt.className = "listen-reason";
                 prompt.textContent = reason + " 원음을 듣고 발화 그대로 적어 주세요.";
-                if (utterance.original_text && utterance.original_text !== originalText) {
+                if (utterance.original_text && (self._heldCandidates[index] || utterance.original_text !== originalText)) {
                     var source = document.createElement("div");
                     source.textContent = "처음 인식한 문장 · " + utterance.original_text;
                     prompt.appendChild(source);
+                }
+                if (self._heldCandidates[index]) {
+                    var held = document.createElement("div");
+                    held.textContent = "보류한 교정 후보 · " + self._heldCandidates[index];
+                    prompt.appendChild(held);
                 }
                 textEl.appendChild(prompt);
             }
@@ -1510,6 +1549,19 @@
             replay.className = "btn-icon listen-again";
             replay.textContent = "원음 듣기";
             var heard = false;
+            var reviewMs = 0, ticking = false, replayStart = 0;
+            function measureReview() {
+                if (ticking) return;
+                ticking = true;
+                var previous = performance.now();
+                function tick(now) {
+                    if (!textarea.isConnected || textarea.readOnly || self._destroyed) return;
+                    if (!document.hidden && now - previous < 1000) reviewMs += Math.max(0, now - previous);
+                    previous = now;
+                    requestAnimationFrame(tick);
+                }
+                requestAnimationFrame(tick);
+            }
             function updateVerify() {
                 verify.textContent = textarea.value === originalText ? "이대로 확인" : "들은 대로 확정";
                 verify.disabled = !heard || !textarea.value.trim() || saveBtn.disabled;
@@ -1518,7 +1570,11 @@
             if (canListen) {
                 updateVerify();
                 replay.addEventListener("click", function () {
+                    measureReview();
+                    replayStart = reviewMs;
                     self._toggleInterval(utterance.start, utterance.end, textEl.closest(".utterance"), replay, null, function () {
+                        // 백그라운드에서 렌더링이 멈춰도 끝까지 들은 구간은 포함한다.
+                        reviewMs = Math.max(reviewMs, replayStart + (utterance.end - utterance.start) * 1000);
                         heard = true;
                         updateVerify();
                     });
@@ -1595,7 +1651,8 @@
                     return;
                 }
                 markSaving();
-                var request = self._saveTranscript(index, originalText, next, listened ? revision : null).then(function (data) {
+                var elapsed = listened && reviewMs >= 1 && reviewMs <= 3600000 ? Math.round(reviewMs) : null;
+                var request = self._saveTranscript(index, originalText, next, listened ? revision : null, elapsed).then(function (data) {
                     persistUtteranceDraft(id, key, null);
                     return data;
                 }).catch(function (err) {
@@ -1623,6 +1680,9 @@
                     }
                     self._transcriptReadVersion++;
                     self._applyTranscriptResponse(data, {force: true, silent: true});
+                    if ((listened || next !== originalText) && !self._els.summaryContent.querySelector("textarea")) {
+                        self._loadSummary();
+                    }
                     var savedRow = self._els.timeline.children[index];
                     if (!savedRow) return;
                     if (listened) {
@@ -1657,7 +1717,7 @@
         /**
          * 편집을 시작했을 때의 문장과 새 문장을 보낸다. 저장 전까지 화면의 원문은 유지한다.
          */
-        ViewerView.prototype._saveTranscript = async function (index, before, after, listenedRevision) {
+        ViewerView.prototype._saveTranscript = async function (index, before, after, listenedRevision, elapsedMs) {
             if (!this._canEditTranscript()) throw new Error("처리 중이거나 읽기 전용인 전사문은 수정할 수 없습니다.");
             var utterances = this._allUtterances.map(function (u, i) {
                 return {
@@ -1673,7 +1733,7 @@
                 method: "PUT", headers: {"Content-Type": "application/json"},
                 body: JSON.stringify({utterances: utterances, vocabulary_edit: {
                     utterance_index: index, before_text: before,
-                    listened: Boolean(listenedRevision), expected_revision: listenedRevision || null
+                    listened: Boolean(listenedRevision), expected_revision: listenedRevision || null, elapsed_ms: elapsedMs || null
                 }}),
             });
         };
@@ -1990,10 +2050,7 @@
             });
 
             if (closestEl) {
-                if (self._foldMicEchoes && closestEl.classList.contains("mic-echo-candidate")) {
-                    self._foldMicEchoes = false;
-                    self._syncMicEchoVisibility();
-                }
+                self._revealUtterance(closestEl);
                 closestEl.classList.add("highlighted");
                 closestEl.scrollIntoView({ behavior: "smooth", block: "center" });
             }
@@ -3895,7 +3952,7 @@
             var candidates = data.mic_echo_candidates || {};
             var numberDisagreements = data.mic_echo_number_disagreements || {};
             var signature = self._buildTranscriptSignature(stage, readonly, utterances)
-                + JSON.stringify([candidates, numberDisagreements, data.echo_folds, data.listening_requests, data.listened]);
+                + JSON.stringify([candidates, numberDisagreements, data.echo_folds, data.listening_requests, data.listened, data.held_candidates]);
             var speakerSignature = JSON.stringify([
                 data.self_speaker_revision, data.self_speaker_id, data.self_speaker_source, data.can_set_self_speaker
             ]);
@@ -3912,6 +3969,7 @@
             self._transcriptSourceStage = stage;
             self._micEchoCandidates = candidates;
             self._listeningRequests = data.listening_requests || {};
+            self._heldCandidates = data.held_candidates || {};
             self._listened = new Set(data.listened || []);
             self._renderMicFolds(data.echo_folds || []);
             self._micEchoNumberDisagreements = numberDisagreements;
@@ -4274,6 +4332,7 @@
                     return;
                 }
 
+                self._decisionWarnings = data.decision_warnings || [];
                 self._showLoadedSummary(data.markdown || "");
 
                 // 요약 생성 버튼 숨기기
@@ -4342,6 +4401,25 @@
             }
 
             els.summaryContent.appendChild(toolbar);
+
+            if (self._decisionWarnings.length) {
+                var warnings = document.createElement("details");
+                warnings.className = "listen-reason";
+                var label = document.createElement("summary");
+                label.textContent = "결정 확인 필요 · " + self._decisionWarnings.length + "곳";
+                warnings.appendChild(label);
+                self._decisionWarnings.forEach(function (warning) {
+                    var line = document.createElement("p");
+                    var button = document.createElement("button");
+                    button.type = "button";
+                    button.className = "btn-icon";
+                    button.textContent = App.formatTime(warning.start) + " 발화 확인";
+                    button.onclick = function () { self._showDecision(warning, button); };
+                    line.append(button, " " + warning.text + " · " + warning.reason);
+                    warnings.appendChild(line);
+                });
+                els.summaryContent.appendChild(warnings);
+            }
 
             // 렌더된 마크다운
             var rendered = document.createElement("div");

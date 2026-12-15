@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any, Literal
 
@@ -181,6 +182,7 @@ class ChatResponse(BaseModel):
     router_verdict: dict[str, Any] | None = None
     wiki_sources: list[dict[str, Any]] | None = None
     topic_brief: bool = False
+    vote_token: str | None = None
 
 
 @router.post("/search", response_model=SearchResponse)
@@ -519,12 +521,14 @@ async def chat(request: Request, body: ChatRequest) -> ChatResponse:
     )
 
     try:
+        # ─── 라우터 비활성 (default) — 기존 동작 100% 보존 ──────────────────
+        from core.chat_scope import lifecycle_intent
         from search.chat import EmptyQueryError as ChatEmptyQueryError
 
-        # ─── 라우터 비활성 (default) — 기존 동작 100% 보존 ──────────────────
+        intent = lifecycle_intent(body.query)
         topic_lookup = not any(
             (body.meeting_id_filter, body.date_filter, body.speaker_filter)
-        ) and meeting_lookup_topic(body.query)
+        ) and (intent or meeting_lookup_topic(body.query))
         if not router_enabled or topic_lookup:
             result = await chat_engine.chat(
                 query=body.query,
@@ -533,8 +537,29 @@ async def chat(request: Request, body: ChatRequest) -> ChatResponse:
                 date_filter=body.date_filter,
                 speaker_filter=body.speaker_filter,
             )
+            token = None
+            if (
+                config is not None
+                and topic_lookup
+                and getattr(result, "grounding_status", "")
+                in {
+                    "grounded",
+                    "no_results",
+                }
+            ):
+                from core.memory_growth import offer_vote
+
+                topic = result.resolved_topic if intent and not intent[1] else ""
+                if not intent or intent[1] or topic or intent[0] == "silent":
+                    token = await asyncio.to_thread(
+                        offer_vote,
+                        config,
+                        f"{topic} {body.query}",
+                        [r.meeting_id for r in result.references],
+                    )
             return ChatResponse(
                 answer=result.answer,
+                vote_token=token,
                 references=_build_chat_references(result.references),
                 query=result.query,
                 has_context=result.has_context,

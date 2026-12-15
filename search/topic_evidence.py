@@ -9,7 +9,7 @@ import re
 import sqlite3
 import unicodedata
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from itertools import pairwise
 
 from config import AppConfig
@@ -264,25 +264,58 @@ def topic_evidence(
     return output
 
 
+def history_matcher(topic: str, spelling: Spellings = ()) -> Callable[[str], bool]:
+    """FTS의 접두어 일치는 후보 검색에만 쓴다. 안건을 연결할 때 조사와 용언 경계를 확인한다."""
+    from core.chat_scope import history_qualifiers
+    from search.topic_minutes import _normalized, _present, _terms
+
+    terms = _terms(topic)
+    specific = [_word(w) for w in history_qualifiers(topic)]
+    specific.extend(_word(link.form) for link in spelling)
+    nouns = [
+        (
+            _word(w),
+            re.compile(
+                rf"(?<!\w){re.escape(w)}(?=하[기로는겠였고면며]|했|합니|해[요서]|되[는기었면]|됐)"
+            ),
+        )
+        for w in topic.split()
+        if re.fullmatch(r"[가-힣]{2,}", w) and _terms(w)
+    ]
+
+    def matches(text: str) -> bool:
+        body = _normalized(text)
+        return (
+            all(_present(t, body) for t in terms)
+            and all(p.search(body) for p in specific)
+            and all(word.search(body) or verb.search(body) for word, verb in nouns)
+        )
+
+    return matches
+
+
 def history_evidence(
     config: AppConfig, topic: str, spelling: Spellings
 ) -> list[tuple[list[SearchResult], list[SourceCandidate]]]:
     """주제어마다 승인된 별칭을 OR로 묶고 최초 회의와 최근 회의들을 날짜순으로 대조한다."""
-    from search.topic_minutes import _normalized, _present, _terms
+    from core.chat_scope import history_qualifiers
+    from search.topic_minutes import _terms
 
     def phrase(word: str) -> str:
         return 'text : "' + word.replace('"', '""') + '"*'
 
     rest = topic
     groups: dict[str, list[str]] = defaultdict(list)
-    for form, variant in spelling:
-        groups[form].append(variant)
-        rest = _word(form).sub(" ", rest)
+    for link in spelling:
+        groups[link.form].append(link.variant)
+        rest = _word(link.form).sub(" ", rest)
+    # 일반 주제 검색에서 제외하는 한 글자·결정 항목도 이력에서는 동명이건을 구분한다.
+    specific = history_qualifiers(rest)
     clauses = [
         "(" + " OR ".join(phrase(v) for v in [form, *variants]) + ")"
         for form, variants in groups.items()
     ]
-    clauses.extend(phrase(w) for w in _terms(rest))
+    clauses.extend(phrase(w) for w in dict.fromkeys((*_terms(rest), *specific)))
     if not clauses:
         return []
     match = " AND ".join(clauses)
@@ -319,16 +352,12 @@ def history_evidence(
     for row in found:
         by_meeting[row.meeting_id].append(row)
     output = []
-    required = _terms(topic)
+    required = history_matcher(topic, spelling)
     for parents in by_meeting.values():
         turns = []
         for turn in build_source_candidates(config, parents):
-            body = _normalized(as_queried(turn.quote.text, spelling))
-            if (
-                not turn.context_only
-                and all(_present(t, body) for t in required)
-                and all(_word(form).search(body) for form in groups)
-            ):
+            body = as_queried(turn.quote.text, spelling)
+            if not turn.context_only and required(body):
                 turns.append(turn)
         if turns:
             output.append((parents, turns))

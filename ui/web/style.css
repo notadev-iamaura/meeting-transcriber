@@ -4759,8 +4759,23 @@ dialog.self-speaker-dialog { width: min(380px, calc(100vw - 32px)); }
 
 .message-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 4px;
   padding-top: 2px;
+}
+
+.agenda-feedback {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.agenda-feedback button {
+  border-color: var(--border);
+  color: var(--accent-text);
 }
 
 .btn-copy {

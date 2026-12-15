@@ -615,6 +615,14 @@ class CorrectionMemoryConfig(BaseModel):
     min_meetings: int = Field(default=2, ge=2, le=50, strict=True)
     max_hints_per_batch: int = Field(default=8, ge=1, le=30, strict=True)
     review_logprob: float = Field(default=-1.0, ge=-10.0, lt=0)
+    stale_days: int = Field(default=90, ge=1, le=3650, strict=True)
+    disable_after_meetings: int = Field(default=2, ge=2, le=50, strict=True)
+    semantic_context: bool = True
+    semantic_min_similarity: float = Field(default=0.855, ge=0.0, le=1.0, allow_inf_nan=False)
+    semantic_centered_min_similarity: float | None = Field(
+        default=0.268, ge=0.0, le=1.0, allow_inf_nan=False
+    )
+    preserve_spoken_length: bool = False
 
 
 class ChatConfig(BaseModel):

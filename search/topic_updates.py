@@ -123,6 +123,9 @@ def _plan_mention(
 ) -> PlanMention | None:
     """질문이나 추측을 제외하고 대상과 업무를 직접 밝힌 문장만 대조한다."""
     text = as_queried(row.quote.text.strip(), spelling)
+    text = re.sub(
+        r"없던\s*(?:걸로|일로|것으로)\s*하기로\s*했습니다[.!。]*$", "취소했습니다.", text
+    )
     if row.context_only or any(
         p.search(text) for p in (_TRANSITION, _QUALIFIED, _UNCERTAIN_UPDATE)
     ):
@@ -202,7 +205,7 @@ def history_event(topic: str, row: SourceCandidate, spelling: Spellings) -> bool
         return True
     text = as_queried(row.quote.text, spelling)
     if _TRANSITION.search(text) or not re.search(
-        r"변경|취소|철회|연기|바꾸|바꿨|미정|보류|재확정", text
+        r"변경|취소|철회|연기|바꾸|바꿨|미정|보류|재확정|없던\s*(?:걸|일)|미룹시다|미루", text
     ):
         return False
     if any(action in topic for action in _PLAN_ACTIVITY.findall(text)):

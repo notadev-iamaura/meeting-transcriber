@@ -783,6 +783,54 @@
   padding-block: 12px;
 }
 
+.growth-table {
+  width: 100%;
+  margin: 12px 0;
+  border-collapse: collapse;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.growth-table :is(th, td) {
+  border-bottom: 0.5px solid var(--border);
+  padding: 7px 4px;
+  text-align: right;
+}
+
+.growth-table th {
+  font-weight: 500;
+}
+
+.growth-table th:first-child {
+  text-align: left;
+}
+
+.growth-table small {
+  display: block;
+  color: var(--text-secondary);
+  font-weight: 400;
+}
+
+.growth-report details {
+  line-height: 1.55;
+  padding-block: 5px;
+  overflow-wrap: anywhere;
+}
+
+.growth-report details[open] {
+  max-height: 42vh;
+  overflow-y: auto;
+}
+
+.memory-comparison {
+  padding: 10px 0;
+  border-bottom: 0.5px solid var(--border);
+}
+
+.memory-comparison button {
+  margin-left: 6px;
+}
+
 .spelling-memory .vocab-header {
   margin-bottom: 4px;
   align-items: center;

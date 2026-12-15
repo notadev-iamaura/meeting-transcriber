@@ -246,6 +246,7 @@ class AutoProcessingScheduler:
                 return False
             summary: dict[str, Any] = {"start": key}
             if self._config.correction_memory.enabled and self._seconds_left() > 0:
+                from core.agenda_review import suggestions
                 from core.correction_memory import nightly_review
                 from core.user_settings import UserSettingsError
 
@@ -253,6 +254,13 @@ class AutoProcessingScheduler:
                     summary["review"] = await run_during_window(
                         lambda: asyncio.to_thread(nightly_review, self._config), self._seconds_left
                     )
+                    agenda = await run_during_window(
+                        lambda: asyncio.to_thread(suggestions, self._config), self._seconds_left
+                    )
+                    summary["agenda"] = {
+                        kind: sum(item["kind"] == kind for item in agenda)
+                        for kind in ("merge", "conflict")
+                    }
                 except (OSError, ValueError, UserSettingsError, NightlyWindowClosed) as exc:
                     logger.warning(f"야간 표기 검토 보류 ({type(exc).__name__})")
             await asyncio.to_thread(atomic_write_json_pinned, marker, summary, backup=False)
