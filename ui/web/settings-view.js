@@ -614,6 +614,7 @@
             self._otherDirty = false;
             self._otherEditVersion = 0;
             self._settingsSavePending = false;
+            self._loadingSettings = true;
             self._nightRequestPending = false;
             self._settingsData = null;
             self._transcriptionCatalog = null;
@@ -621,8 +622,11 @@
             self._focusTimer = null;
             self._render();
             self._bind();
-            self._loadSettings();
-            self._loadTranscriptionModels();
+            self._syncSaveAvailability();
+            Promise.all([self._loadSettings(), self._loadTranscriptionModels()]).finally(function () {
+                self._loadingSettings = false;
+                self._syncSaveAvailability();
+            });
         }
 
         GeneralSettingsPanel.prototype._render = function () {
@@ -1176,6 +1180,12 @@
                     els.autoProcessingAction.value = data.auto_processing_action;
                 }
                 els.autoProcessingRunOnStartup.checked = !!data.auto_processing_run_on_startup_if_missed;
+                // 구버전 응답에 빠진 필드는 화면에 표시한 초기값과 비교한다.
+                // 최초 로드만으로 이탈 경고를 띄우거나 실행 전에 기본값을 덮어쓰지 않는다.
+                var shown = self._nightSettings();
+                Object.keys(shown).forEach(function (key) {
+                    if (data[key] == null) self._settingsData[key] = shown[key];
+                });
                 self._loadAutoProcessingStatus();
                 self._setDirty(false);
             } catch (err) {
@@ -1446,6 +1456,13 @@
             }
         };
 
+        GeneralSettingsPanel.prototype._syncSaveAvailability = function () {
+            var save = this._els.saveBtn;
+            save.disabled = this._loadingSettings || !this._settingsData ||
+                this._nightRequestPending || this._settingsSavePending;
+            save.title = this._loadingSettings ? "일반 설정과 전사 모델을 확인하고 있어요." : "";
+        };
+
         GeneralSettingsPanel.prototype._setDirty = function (dirty, nightly) {
             if (!nightly) this._otherDirty = !!dirty;
             if (dirty && !nightly) this._otherEditVersion++;
@@ -1456,7 +1473,7 @@
             if (this._dirty) {
                 els.saveStatus.textContent = "저장되지 않은 변경";
                 els.saveStatus.className = "settings-save-status warning";
-                els.saveBtn.disabled = this._nightRequestPending || this._settingsSavePending;
+                this._syncSaveAvailability();
             } else {
                 els.saveStatus.textContent = "변경 전";
                 els.saveStatus.className = "settings-save-status";
@@ -1513,7 +1530,7 @@
             var otherEditVersion = this._otherEditVersion;
             this._settingsSavePending = true;
             this._syncNightButton();
-            els.saveBtn.disabled = true;
+            this._syncSaveAvailability();
             els.saveBtn.textContent = "저장 중…";
             els.saveStatus.textContent = "";
 
@@ -1583,7 +1600,7 @@
                 this._syncNightButton();
                 els.audioRetention.disabled = !this._settingsData ||
                     typeof this._settingsData.lifecycle_audio_retention_enabled !== "boolean";
-                els.saveBtn.disabled = false;
+                this._syncSaveAvailability();
                 els.saveBtn.textContent = "변경사항 저장";
             }
         };
@@ -1693,7 +1710,7 @@
 
         GeneralSettingsPanel.prototype._runAutoProcessingNow = async function () {
             var els = this._els;
-            if (!this._settingsData || this._nightRequestPending || this._nightProcessing || els.saveBtn.disabled) return;
+            if (!this._settingsData || this._nightRequestPending || this._nightProcessing || this._settingsSavePending) return;
             var fields = [els.autoProcessingRecentHours, els.autoProcessingMaxItems, els.autoProcessingRunAt, els.autoProcessingStopAt];
             var invalid = fields.find(function (input) { return !input.value || !input.checkValidity(); });
             if (invalid) {
@@ -1705,7 +1722,7 @@
             var changes = Object.fromEntries(Object.entries(options).filter(([key, value]) => this._settingsData[key] !== value));
             this._nightRequestPending = true;
             this._syncNightButton();
-            els.saveBtn.disabled = true;
+            this._syncSaveAvailability();
             if (els.autoProcessingStatus) {
                 els.autoProcessingStatus.textContent = "처리 중";
             }
@@ -1755,7 +1772,7 @@
                 }
             } finally {
                 this._nightRequestPending = false;
-                els.saveBtn.disabled = false;
+                this._syncSaveAvailability();
                 this._syncNightButton();
             }
         };
@@ -2686,6 +2703,10 @@
         VocabularySettingsPanel.prototype._render = function () {
             this._host.innerHTML = [
                 '<div class="settings-content vocabulary-panel">',
+                '  <section class="settings-section spelling-memory growth-report" id="memoryReport" hidden aria-labelledby="memoryReportHeading">',
+                '    <div class="vocab-header"><h3 class="settings-section-title" id="memoryReportHeading">회의 검수 결과</h3></div>',
+                '    <div id="memoryResults" aria-live="polite"></div>',
+                '  </section>',
                 '  <section class="settings-section spelling-memory" id="spellingMemory" aria-labelledby="spellingTitle">',
                 '    <div class="vocab-header">',
                 '      <h3 class="settings-section-title" id="spellingTitle">여러 회의에서 반복된 표기</h3>',
@@ -2738,6 +2759,8 @@
             this._els = {
                 addBtn: document.getElementById("vocabAddBtn"),
                 memory: document.getElementById("spellingMemory"),
+                report: document.getElementById("memoryReport"),
+                results: document.getElementById("memoryResults"),
                 guide: document.getElementById("spellingGuide"),
                 status: document.getElementById("spellingStatus"),
                 refresh: document.getElementById("spellingRefresh"),
@@ -2838,7 +2861,9 @@
                 var data = await App.apiRequest("/vocabulary/memory");
                 if (version !== self._memoryVersion) return;
                 els.memory.hidden = !data.enabled;
+                els.report.hidden = !data.enabled;
                 if (!data.enabled) return;
+                self._loadInsights(data.items, version);
                 els.guide.textContent = "승인하면 다음 교정에 참고하고 전체 회의 채팅에서 두 표기를 함께 찾아요. 서로 다른 회의 " + data.min_meetings + "건에서 원음을 듣고 확인하면 정확히 일치하는 표기를 자동으로 바꾸도록 선택할 수 있어요.";
                 if (data.nightly) {
                     var n = data.nightly;
@@ -2886,6 +2911,130 @@
             }
         };
 
+        VocabularySettingsPanel.prototype._loadInsights = async function (items, version) {
+            var self = this, root = self._els.results;
+            function add(parent, type, text, cls) {
+                var node = document.createElement(type);
+                if (cls) node.className = cls;
+                if (text) node.textContent = text;
+                parent.appendChild(node);
+                return node;
+            }
+            root.textContent = "검수한 발화를 대조하고 있어요.";
+            try {
+                var info = await App.apiRequest("/vocabulary/memory/insights");
+                if (version !== self._memoryVersion || !root.isConnected) return;
+                if (!info.enabled) { self._els.report.hidden = true; return; }
+                root.replaceChildren();
+                var g = info.growth;
+                var guide = "같은 전사 모델로 원음을 확인한 회의 " + g.count + "건";
+                if (g.count < g.required) guide += " · " + (g.required - g.count) + "건 더 쌓이면 비교할 수 있어요.";
+                if (g.excluded) guide += " · 다른 모델이나 정보 부족으로 " + g.excluded + "건 제외";
+                add(root, "p", guide, "vocab-desc");
+                var table = add(root, "table", "", "growth-table");
+                var head = add(add(table, "thead"), "tr");
+                ["지표", "처음 10회", "최근 10회", "각 표본"].forEach(function (title, i) {
+                    var cell = add(head, "th", title);
+                    cell.scope = "col";
+                    if (g.dates && (i === 1 || i === 2)) add(cell, "small", g.dates[i - 1].join(" ~ "));
+                });
+                var body = add(table, "tbody");
+                var counts = [];
+                [
+                    ["terms", "전문용어 정확도", "%"],
+                    ["repeat", "반복 오인식", "건"],
+                    ["seconds", "회의당 검수 시간", "초"],
+                    ["search", "안건 검색 성공률", "%"],
+                    ["harm", "잘못된 자동 교정", "건"]
+                ].forEach(function (item) {
+                    var metric = g.metrics[item[0]], row = add(body, "tr");
+                    add(row, "th", item[1]).scope = "row";
+                    ["first", "recent"].forEach(function (key) {
+                        var text = "—";
+                        if (metric && metric.n) {
+                            text = item[2] === "%" ? (100 * metric[key] / metric.n).toFixed(1) + "%" : metric[key] + item[2];
+                        }
+                        var cell = add(row, "td", text);
+                        if (key === "recent" && metric && metric.n) {
+                            var rate = item[2] === "%";
+                            var change = (metric.recent - metric.first) * (rate ? 100 / metric.n : 1);
+                            var delta = Number(change.toFixed(1));
+                            var unit = rate ? "%p" : item[2];
+                            add(cell, "small", change === 0 ? "변화 없음" :
+                                (change > 0 ? "+" : "−") + (delta ? Math.abs(delta) + unit : "0.1" + unit + " 미만"));
+                        }
+                    });
+                    add(row, "td", metric && metric.n ? String(metric.n) : "—");
+                    var coverage = g.coverage && g.coverage[item[0]];
+                    if (coverage) {
+                        var unit = item[0] === "seconds" ? "문장에 시간 기록" : "건";
+                        counts.push(item[1] + " · 처음 " + coverage[0] + " / 최근 " + coverage[1] + unit);
+                    }
+                });
+                var notes = add(root, "details");
+                add(notes, "summary", "표본과 계산 방법");
+                add(notes, "p", "서로 겹치지 않는 두 기간에서 같은 용어별로 검수한 문장 수를 맞췄어요. 듣기 전 화면의 표기가 정답과 일치한 비율과 이전에 고친 오인식이 다시 남은 건수를 봅니다. 잘못된 자동 교정은 적용 직전 문장이 정답이었던 경우예요.");
+                add(notes, "p", "검수 시간은 첫 재생부터 확정까지 화면에 머문 시간의 회의당 평균이에요. 검색은 검색 당시 최신 회의를 기준으로 같은 질문에 직접 남긴 평가를 비교해요. — 표시는 비교할 근거가 부족하다는 뜻이에요.");
+                if (counts.length) {
+                    add(notes, "strong", "비교 전 검수량 · 처음 " + g.reviewed[0] + "문장 / 최근 " + g.reviewed[1] + "문장");
+                    var countList = add(notes, "ul");
+                    counts.forEach(function (line) { add(countList, "li", line); });
+                    add(notes, "p", "같은 항목의 수가 다르면 처음 기간에서는 가장 이른 기록, 최근 기간에서는 가장 늦은 기록을 씁니다. 검수량이나 난이도 차이도 결과에 영향을 줍니다.");
+                }
+                var comparisons = new Map();
+                info.agenda.forEach(function (pair) {
+                    var key = JSON.stringify([pair.before, pair.after]);
+                    if (!comparisons.has(key)) comparisons.set(key, {pair: pair, kinds: new Set()});
+                    comparisons.get(key).kinds.add(pair.kind);
+                });
+                var agendas = add(root, "details");
+                add(agendas, "summary", "결정 충돌과 통합 후보 · " + comparisons.size + "건");
+                if (!comparisons.size) add(agendas, "p", "비교할 안건이 아직 없어요.");
+                comparisons.forEach(function (entry) {
+                    var pair = entry.pair;
+                    var block = add(agendas, "div", "", "memory-comparison");
+                    var label = entry.kinds.has("conflict") ? "결정 충돌 확인 필요" : "같은 안건인지 검토해 주세요";
+                    if (entry.kinds.size > 1) label = "같은 안건이라면 두 결정의 차이를 확인해 주세요";
+                    add(block, "strong", label);
+                    [pair.before, pair.after].forEach(function (event) {
+                        var link = add(block, "a", event.day + " " + App.formatTime(event.start) + " · " + event.text);
+                        var path = "/app/viewer/" + encodeURIComponent(event.meeting_id) + "?t=" + encodeURIComponent(event.start);
+                        link.href = path;
+                        link.addEventListener("click", function (e) {
+                            if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+                            e.preventDefault();
+                            Router.navigate(path);
+                        });
+                    });
+                });
+                var history = add(root, "details");
+                add(history, "summary", "표기 변경 이력 · " + info.history.changes.length + "건");
+                if (!info.history.changes.length) add(history, "p", "표기를 승인하거나 보류하면 변경 전 상태를 여기에서 복원할 수 있어요.");
+                var labels = {approve: "승인", apply: "자동 적용", pause: "승인 취소", dismiss: "숨김", restore: "다시 검토",
+                    review: "검토 대기", disabled: "사용 중지", dismissed: "숨김", disable: "오교정 반복으로 자동 중지", archive: "근거 소실로 정리", rollback: "이전 상태 복원"};
+                var names = new Map(items.map(function (item) { return [item.key, item.alias + " → " + item.term]; }));
+                info.history.changes.forEach(function (change) {
+                    var row = add(history, "div", "", "memory-comparison");
+                    add(row, "span", change.at.slice(0, 16).replace("T", " ") + " · " + (names.get(change.key) || "이전 표기") + " · " + labels[change.action]);
+                    if (!change.restorable) return;
+                    var restore = add(row, "button", "‘" + labels[change.previous] + "’ 상태로 복원", "btn-icon");
+                    restore.type = "button";
+                    restore.addEventListener("click", async function () {
+                        restore.disabled = true;
+                        try {
+                            await App.apiPost("/vocabulary/memory/rollback", {change: change.id, revision: info.history.revision});
+                            if (root.isConnected) self._loadMemory("선택한 표기를 복원했어요.", change.key);
+                        } catch (err) {
+                            restore.disabled = false;
+                            add(row, "p", err.message, "vocab-note").setAttribute("role", "alert");
+                        }
+                    });
+                });
+            } catch (err) {
+                if (version === self._memoryVersion) root.textContent = "검수 결과를 불러오지 못했어요. " + err.message;
+            }
+        };
+
         VocabularySettingsPanel.prototype._memoryRow = function (item, threshold) {
             var self = this;
             var row = document.createElement("div");
@@ -2894,11 +3043,13 @@
             var label = {
                 review: "검토 대기", active: "교정에 사용 중", dismissed: "숨김",
                 conflict: "다른 표기도 있어 사용 보류", manual: "직접 등록한 용어 우선",
-                insufficient: "근거가 줄어 사용 보류", reverted: "원음 확인 후 되돌린 표기 · 사용 보류"
+                insufficient: "근거가 줄어 사용 보류", reverted: "원음 확인 후 되돌린 표기 · 사용 보류",
+                disabled: "오교정 반복으로 자동 중지"
             }[item.status];
             if (item.automatic && item.status === "active") {
-                label = item.scope ? "‘" + item.scope + "’가 있는 문장에서 자동 적용" : "일치하는 표기에 자동 적용";
+                label = item.scope ? "‘" + item.scope + "’가 있는 문장에서 자동 적용" : "표기와 문맥이 맞으면 자동 적용";
             }
+            if (item.stale) label += " · 오래된 근거로 우선순위 낮춤";
             row.innerHTML = '<div class="vocab-card-main"><div class="vocab-term"></div>' +
                 '<details><summary></summary></details></div><div class="vocab-card-actions"></div>';
             var pair = item.alias + " → " + item.term;

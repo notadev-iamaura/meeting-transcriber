@@ -27,7 +27,12 @@ from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Literal
 
 from config import AppConfig, ChatConfig, get_config
-from core.chat_scope import ChatSourceScope, change_history_topic, meeting_lookup_topic
+from core.chat_scope import (
+    ChatSourceScope,
+    change_history_topic,
+    lifecycle_intent,
+    meeting_lookup_topic,
+)
 from core.correction_memory import Spellings
 from core.llm_backend import (
     LLMBackend,
@@ -194,6 +199,8 @@ class ChatResponse:
     repair_actions: list[str] = field(default_factory=list)
     error_message: str | None = None
     topic_brief: bool = False
+    # 질의 시점의 대화 주제다. 뒤따른 다른 질문으로 검색 평가 대상이 바뀌지 않게 한다.
+    resolved_topic: str = field(default="", repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         """딕셔너리로 변환한다 (JSON 직렬화용).
@@ -236,6 +243,7 @@ class ChatSession:
         """
         self._max_pairs = max_pairs
         self._history: list[ChatMessage] = []
+        self.last_topic = ""
 
     @property
     def history(self) -> list[ChatMessage]:
@@ -247,7 +255,7 @@ class ChatSession:
         """현재 유지 중인 대화 쌍 수."""
         return len(self._history) // 2
 
-    def add_exchange(self, user_query: str, assistant_answer: str) -> None:
+    def add_exchange(self, user_query: str, assistant_answer: str, *, topic: str = "") -> None:
         """사용자 질문과 AI 답변 쌍을 이력에 추가한다.
 
         최대 쌍 수를 초과하면 가장 오래된 쌍부터 제거한다.
@@ -257,6 +265,7 @@ class ChatSession:
             assistant_answer: AI 답변
         """
         self._history.append(ChatMessage(role="user", content=user_query))
+        self.last_topic = topic
         self._history.append(ChatMessage(role="assistant", content=assistant_answer))
 
         # 슬라이딩 윈도우: 최대 쌍 수 초과 시 가장 오래된 쌍 제거
@@ -267,6 +276,7 @@ class ChatSession:
     def clear(self) -> None:
         """대화 이력을 초기화한다."""
         self._history.clear()
+        self.last_topic = ""
 
     def to_ollama_messages(self) -> list[dict[str, str]]:
         """대화 이력을 Ollama API 형식으로 변환한다.
@@ -428,6 +438,40 @@ def _build_references(results: list[SearchResult]) -> list[ChatReference]:
     return references
 
 
+def _decision_notice(config: AppConfig, references: list[ChatReference]) -> str:
+    """원문 인용은 보존하고 불확실한 인용 번호만 별도로 안내한다."""
+    from core.listening_review import decision_warnings
+
+    cache: dict[str, list[dict[str, Any]]] = {}
+    affected = []
+    for n, ref in enumerate(references, 1):
+        if ref.meeting_id not in cache:
+            cache[ref.meeting_id] = decision_warnings(config, ref.meeting_id)
+        if any(
+            ref.source_kind == "minutes"
+            or (
+                ref.quote is not None
+                and row["start"] == ref.quote.start_time
+                and row["speaker"] == ref.quote.speaker
+                and ref.quote.text in row["text"]
+            )
+            or (
+                ref.quote is None
+                and row["start"] is not None
+                and ref.start_time is not None
+                and ref.end_time is not None
+                and ref.start_time <= row["start"] < ref.end_time
+            )
+            for row in cache[ref.meeting_id]
+        ):
+            affected.append(str(n))
+    if not affected:
+        return ""
+    return (
+        "\n\n결정 확인 필요 · 참조 " + ", ".join(affected) + "의 원음과 합의 조건을 확인해 주세요."
+    )
+
+
 def _minutes_reference(parent: ChatReference, excerpt: str, *, digest: str = "") -> ChatReference:
     """회의록 문장의 출처를 보존하며 전사 청크의 화자와 발언 시각을 분리한다."""
     from hashlib import sha256
@@ -497,7 +541,9 @@ def _render_topic_briefs(
     )
     historical: dict[str, str] = {}
     also = (
-        " · " + ", ".join(f"‘{escape_source_markdown(v)}’" for _, v in spelling) + " 표기도 검색"
+        " · "
+        + ", ".join(f"‘{escape_source_markdown(link.variant)}’" for link in spelling)
+        + " 표기도 검색"
         if spelling
         else ""
     )
@@ -614,13 +660,13 @@ def _topic_with_spellings(
     Spellings,
 ]:
     """변경 이력은 직접 인용 가능한 발언으로, 일반 질문은 안건별 요약으로 처리한다."""
-    from core.correction_memory import alternate_topic, topic_spellings
+    from core.correction_memory import as_queried, spelling_links
     from search.topic_evidence import history_evidence
     from search.topic_minutes import _normalized, _present, _terms
     from search.topic_updates import history_event
 
+    aliases = spelling_links(config, topic)
     if history_only:
-        aliases = topic_spellings(config, topic)
         events = []
         for parents, turns in history_evidence(config, topic, aliases):
             direct = [t for t in turns if history_event(topic, t, aliases)]
@@ -635,10 +681,10 @@ def _topic_with_spellings(
             return (events, {}, False), aliases
 
     primary = _minutes_fast_context(config, topic, max_chars, allow_partial=allow_partial)
-    alternate = alternate_topic(config, topic)
-    if not alternate:
+    if len(aliases) != 1:
         return primary, ()
-    other, original, variant = alternate
+    link = aliases[0]
+    other, original, variant = link.alternate(topic), link.form, link.variant
     extra = _minutes_fast_context(config, other, max_chars, allow_partial=allow_partial)
     if not extra:
         return primary, ()
@@ -652,7 +698,9 @@ def _topic_with_spellings(
     added = [
         (ps, b)
         for ps, b in extra[0]
-        if b.anchor.meeting_id not in known and matches(b, variant, other)
+        if b.anchor.meeting_id not in known
+        and matches(b, variant, other)
+        and as_queried(b.anchor.quote.text, aliases) != b.anchor.quote.text
     ]
     if not added:
         return primary, ()
@@ -662,7 +710,7 @@ def _topic_with_spellings(
         merged.append((ps, b))
         if b.anchor.meeting_id in extra[1]:
             merged_notes[b.anchor.meeting_id] = extra[1][b.anchor.meeting_id]
-    return (merged, merged_notes, limited or extra[2]), ((original, variant),)
+    return (merged, merged_notes, limited or extra[2]), aliases
 
 
 def _minutes_fast_context(
@@ -1640,6 +1688,9 @@ class ChatEngine:
                 source_scope=source_scope,
                 contexts=contexts,
             )
+            answer += await asyncio.to_thread(_decision_notice, self._config, references)
+            if epoch != self._transcript_epoch:
+                raise ChatError("원문이 변경되었습니다. 다시 질문해 주세요.")
             if store_history and selected and epoch == self._transcript_epoch:
                 self.get_session(session_id).add_exchange(query, answer)
             return ChatResponse(
@@ -1684,6 +1735,50 @@ class ChatEngine:
         epoch = self._transcript_epoch
         called = False
         try:
+            if intent := lifecycle_intent(query):
+                from search.agenda_timeline import Event, timeline
+
+                kind, requested = intent
+                events: list[Event]
+                subject = requested
+                scoped_task = kind == "silent" and bool(re.search(r"(?:이|그|해당)\s*안건", query))
+                if not subject and (kind != "silent" or scoped_task):
+                    subject = self.get_session(session_id).last_topic
+                if scoped_task and not subject:
+                    title, events = "후속 업무를 확인할 안건 이름을 함께 적어 주세요.", []
+                else:
+                    title, events = await asyncio.to_thread(timeline, self._config, subject, kind)
+                if epoch != self._transcript_epoch:
+                    raise _SourceChangedError("안건 확인 중 전사문이 변경되었습니다.")
+                lines = [title]
+                sources = []
+                for event in events:
+                    sources.append(
+                        _quote_reference(_build_references([event.parent])[0], event.row)
+                    )
+                    stage = "확인 필요 · " + event.stage if event.weak else event.stage
+                    lines.append(
+                        f"- {event.day or '날짜 미상'} · {stage} · {escape_source_markdown(event.row.quote.text)} [참조 {len(sources)}]"
+                    )
+                if (
+                    len({e.row.meeting_id for e in events})
+                    >= self._chat_config.history_max_meetings
+                ):
+                    lines.append("첫 회의와 최근 회의 위주로 표시해 중간 기록이 빠질 수 있습니다.")
+                answer = "\n".join(lines)
+                if store_history:
+                    self.get_session(session_id).add_exchange(query, answer, topic=subject)
+                return ChatResponse(
+                    answer,
+                    sources,
+                    query,
+                    has_context=bool(events),
+                    llm_used=False,
+                    llm_called=False,
+                    topic_brief=True,
+                    grounding_status="grounded" if events else "no_results",
+                    resolved_topic=subject,
+                )
             max_chars = max(
                 0,
                 int(
@@ -1725,8 +1820,11 @@ class ChatEngine:
                 )
                 if limited:
                     answer += "\n\n가용 메모리가 적어 전사문과 회의록에서 직접 확인한 내용까지 표시했습니다."
+                answer += await asyncio.to_thread(_decision_notice, self._config, refs)
+                if epoch != self._transcript_epoch:
+                    raise _SourceChangedError("주제 확인 중 전사문이 변경되었습니다.")
                 if store_history:
-                    self.get_session(session_id).add_exchange(query, answer)
+                    self.get_session(session_id).add_exchange(query, answer, topic=topic)
                 return ChatResponse(
                     answer, refs, query, llm_used=False, llm_called=False, topic_brief=True
                 )
@@ -1932,8 +2030,11 @@ class ChatEngine:
             answer, references = _render_topic_briefs(
                 topic, briefs, current_notes, history_only=bool(change_history_topic(query))
             )
+            answer += await asyncio.to_thread(_decision_notice, self._config, references)
+            if epoch != self._transcript_epoch:
+                raise _SourceChangedError("주제 확인 중 전사문이 변경되었습니다.")
             if store_history:
-                self.get_session(session_id).add_exchange(query, answer)
+                self.get_session(session_id).add_exchange(query, answer, topic=topic)
             return ChatResponse(
                 answer,
                 references,
@@ -2082,7 +2183,7 @@ class ChatEngine:
         topic = (
             None
             if any((meeting_id_filter, date_filter, speaker_filter, source_scope))
-            else meeting_lookup_topic(query)
+            else (query if lifecycle_intent(query) else meeting_lookup_topic(query))
         )
         if topic:
             return await self._topic_chat(topic, query, session_id)
@@ -2194,6 +2295,9 @@ class ChatEngine:
             # NFC 정규화 적용
             answer = unicodedata.normalize("NFC", answer.strip())
             answer = _question_only_answer_context(query, answer, search_results)
+            answer += await asyncio.to_thread(_decision_notice, self._config, references)
+            if transcript_epoch != self._transcript_epoch:
+                raise ChatError("원문이 수정되었습니다. 다시 질문해 주세요.")
 
             # 대화 이력에 추가
             session.add_exchange(query, answer)
@@ -2288,7 +2392,7 @@ class ChatEngine:
         topic = (
             None
             if any((meeting_id_filter, date_filter, speaker_filter, source_scope))
-            else meeting_lookup_topic(query)
+            else (query if lifecycle_intent(query) else meeting_lookup_topic(query))
         )
         if topic or (self._chat_config.source_bound_answers and source_bound_question(query)):
             epoch = self._transcript_epoch
@@ -2328,8 +2432,11 @@ class ChatEngine:
                     "data": {"message": "원문이 변경되어 답변을 이력에 저장하지 않았습니다."},
                 }
                 return
-            if response.has_context:
-                self.get_session(session_id).add_exchange(query, response.answer)
+            if response.has_context or response.resolved_topic:
+                intent = lifecycle_intent(query)
+                session = self.get_session(session_id)
+                subject = response.resolved_topic if intent else topic
+                session.add_exchange(query, response.answer, topic=subject or "")
             yield {
                 "type": "done",
                 "data": {
@@ -2549,6 +2656,7 @@ class ChatEngine:
             full_answer = "".join(full_answer_parts)
             full_answer = unicodedata.normalize("NFC", full_answer.strip())
             completed_answer = _question_only_answer_context(query, full_answer, search_results)
+            completed_answer += await asyncio.to_thread(_decision_notice, self._config, references)
             if completed_answer != full_answer:
                 yield {"type": "token", "data": completed_answer[len(full_answer) :]}
                 full_answer = completed_answer

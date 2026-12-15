@@ -377,7 +377,9 @@ def test_meeting_list_loads_more_in_50_item_pages(
         page.wait_for_function("() => document.querySelectorAll('.meeting-item').length === 120")
         assert page.locator("#listCount").inner_text().strip() == "120/120"
 
-    assert requests[:3] == [(0, 50), (50, 50), (100, 50)]
+    # 홈의 최근 녹취 조회와 사이드바 페이지 요청의 도착 순서는 독립적이다.
+    assert (0, 6) in requests
+    assert [r for r in requests if r != (0, 6)] == [(0, 50), (50, 50), (100, 50)]
 
 
 @pytest.mark.parametrize("width", [390, 1280])
@@ -668,7 +670,9 @@ def test_home_route_stats_actions_dropdowns_and_public_boundary(
         assert page.locator(".home-stats").count() == 1
         assert page.locator(".empty-view").count() == 1
         assert page.locator("#homeStatTotal").inner_text() == "9"
-        expect(page.get_by_role("button", name="녹음 시작", exact=True)).to_be_visible()
+        expect(
+            page.get_by_label("홈 빠른 작업").get_by_role("button", name="녹음 시작", exact=True)
+        ).to_be_visible()
         assert page.locator("#homeStatQueue").inner_text() == "3"
         assert page.locator("#homeStatQueueSub").inner_text() == "미전사 4"
         assert page.locator("#homeStatActive").inner_text() == "1"
@@ -3347,6 +3351,7 @@ def test_global_logo_click_navigates_home(browser: Browser, spa_static_server: s
         page.wait_for_selector("#globalHomeButton")
         assert page.locator("#brandHomeLink").get_attribute("href").endswith("/app")
 
+        expect(page.locator("#settingsSaveStatus")).to_have_text("변경 전")
         page.click("#globalHomeButton")
         page.wait_for_function("() => window.location.pathname === '/app'")
 
@@ -3476,6 +3481,57 @@ def test_viewer_actions_are_grouped_by_risk(browser: Browser, spa_static_server:
             page.locator("#viewerSummaryContent .summary-toolbar").get_by_text("편집").count() == 1
         )
         assert page.get_by_text("요약 재생성", exact=True).count() == 0
+
+
+def test_decision_review_targets_the_right_speaker(
+    browser: Browser, spa_static_server: str
+) -> None:
+    """같은 시각의 다른 화자나 예전 요약의 문장으로 검수가 넘어가지 않는다."""
+    first = dict(speaker="SPEAKER_00", start=2, end=4, text="좋습니다.")
+    target = dict(speaker="SPEAKER_01", start=2, end=4, text="계약은 잠정 합의했습니다.")
+    warnings = [
+        dict(target, index=0, reason="오래된 근거"),
+        dict(target, index=1, reason="조건 확인"),
+    ]
+    responses = {
+        "meeting-a": dict(meeting_id="meeting-a", status="completed", skipped_steps=[]),
+        "transcript": dict(
+            utterances=[first, target],
+            speakers=["SPEAKER_00", "SPEAKER_01"],
+            num_speakers=2,
+            total_utterances=2,
+            source_stage="correct",
+            readonly=False,
+        ),
+        "summary": dict(meeting_id="meeting-a", markdown="# 회의", decision_warnings=warnings),
+        "pipeline-state": dict(status="missing", step_results=[], skipped_steps=[]),
+    }
+
+    def viewer_api(route: Route) -> None:
+        path = urlparse(route.request.url).path
+        key = path.rsplit("/", 1)[-1]
+        if path.startswith("/api/meetings/meeting-a") and key in responses:
+            route.fulfill(json=responses[key])
+        else:
+            _mock_api(route)
+
+    with _spa_page(
+        browser,
+        spa_static_server,
+        {"width": 1024, "height": 768},
+        path="/app/viewer/meeting-a",
+        api_handler=viewer_api,
+    ) as page:
+        page.locator(".utterance").nth(1).wait_for()
+        page.locator("#viewerTabSummary").click()
+        page.get_by_text("결정 확인 필요 · 2곳").click()
+        page.locator(".listen-reason p").filter(has_text="오래된 근거").locator("button").click()
+        expect(page.get_by_text("발화가 달라졌어요. 요약 새로고침")).to_be_visible()
+        expect(page.locator(".utterance-textarea")).to_have_count(0)
+        page.locator(".listen-reason p").filter(has_text="조건 확인").locator("button").click()
+        expect(page.locator(".utterance").nth(1).locator("textarea")).to_have_value(target["text"])
+        expect(page.get_by_role("button", name="원음 듣기", exact=True)).to_be_visible()
+        expect(page.get_by_role("button", name="이대로 확인", exact=True)).to_be_disabled()
 
 
 def test_recorded_viewer_can_choose_openai_for_only_this_meeting(

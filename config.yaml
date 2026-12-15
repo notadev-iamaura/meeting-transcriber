@@ -103,6 +103,12 @@ correction_memory:
   min_meetings: 2           # 같은 회의의 반복 발언은 한 건으로 계산
   max_hints_per_batch: 8    # 현재 발화에 등장한 표기만 전달
   review_logprob: -1.0      # 평균 로그 확률이 제공된 구간에서 이 값 미만이면 원음 확인 요청
+  stale_days: 90            # 최근 표기 근거가 오래된 후보는 뒤로 정렬
+  disable_after_meetings: 2 # 서로 다른 회의에서 반복해서 되돌리면 자동 중지
+  semantic_context: true    # 단서가 겹치지 않을 때 설치된 로컬 E5로 같은 절의 의미 대조
+  semantic_min_similarity: 0.855  # 별도 개발 주제의 엇갈린 조합 99.5백분위 올림
+  semantic_centered_min_similarity: 0.268  # 보조 비교. null 또는 위 기준 변경 시 사용 안 함
+  preserve_spoken_length: false  # 원음 우선 검수. 한글 음절 수가 달라지는 모델 교정을 보류
 
 # === Decision Wiki 설정 ===
 # wiki.enabled / root / dry_run 등은 코드 기본값(config.py WikiConfig) 사용.

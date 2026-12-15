@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 from functools import cache
 from itertools import islice
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, TypedDict
 
 from config import AppConfig, get_config
 from core.model_manager import (
@@ -43,6 +43,16 @@ from core.preflight import run_preflight
 from steps.embedder import _CHROMA_COLLECTION_NAME, _FTS_TABLE_NAME
 
 logger = logging.getLogger(__name__)
+
+if TYPE_CHECKING:
+    from core.correction_memory import Spellings
+
+
+class _KeywordOptions(TypedDict, total=False):
+    """키워드 검색에 필요한 필터와 승인 표기만 전달한다."""
+
+    label_matches: Callable[[str, str], bool]
+    spelling: Spellings
 
 
 # === 에러 계층 ===
@@ -225,6 +235,8 @@ def _combine_rrf(
     top_k: int,
     *,
     query: str | None = None,
+    spelling: Spellings = (),
+    speaker_label_filter: str | None = None,
     meeting_id_filter: str | None = None,
     date_filter: str | None = None,
     speaker_filter: str | None = None,
@@ -322,7 +334,15 @@ def _combine_rrf(
             )
         )
 
-    # 점수는 그대로 두고, 명시한 검색어의 유일한 원문 근거가 잘리지 않게 한다.
+    # 긴 질문의 비슷한 순위에서는 여러 주제어가 함께 있는 근거를 먼저 고른다.
+    # 필터 검색의 범위와 짧은 원문 검색의 순위 계약은 유지한다.
+    if (
+        query
+        and rrf_k > 0
+        and fts_weight > 0
+        and not (date_filter or meeting_id_filter or speaker_filter or speaker_label_filter)
+    ):
+        _support_topic(scored_results, query, spelling, rrf_k)
     scored_results.sort(key=lambda r: r.score, reverse=True)
     selected = scored_results[:top_k]
     anchors = _lexical_anchors(query)
@@ -352,6 +372,27 @@ def _combine_rrf(
         selected.sort(key=lambda result: result.score, reverse=True)
         break
     return selected
+
+
+def _support_topic(results: list[SearchResult], query: str, spelling: Spellings, k: int) -> None:
+    """같은 단어의 반복은 한 번만 센다. 표기 통일은 순위 계산에만 쓴다."""
+    from core.correction_memory import _word, as_queried
+    from search.source_query import topic_content_terms
+
+    if _lexical_anchors(query):
+        return
+    terms = {w.casefold() for w in topic_content_terms(query) if len(w) >= 2}
+    if len(terms) < 3:
+        return
+    anchors = [_word(link.form) for link in spelling]
+    for result in results:
+        body = as_queried(result.text, spelling).casefold() if spelling else result.text.casefold()
+        count = sum(_contains_lexical_anchors(body, [word]) for word in terms)
+        if count >= 2 and any(pattern.search(body) for pattern in anchors):
+            # 이미 표기를 통일한 회의는 원래 질의로 검색할 때 해당 낱말의
+            # 순위 기여를 잃는다. 승인 문맥을 통과한 대체 형태에 한해 보완한다.
+            count += len(terms) if body != result.text.casefold() else count
+        result.score *= 1 + min(count, k) / k
 
 
 def _contains_lexical_anchors(text: str, anchors: list[str]) -> bool:
@@ -571,6 +612,7 @@ def _search_fts(
     *,
     strict: bool = False,
     label_matches: Callable[[str, str], bool] | None = None,
+    spelling: Spellings = (),
 ) -> list[dict[str, Any]]:
     """SQLite FTS5에서 키워드 검색을 수행한다.
 
@@ -588,6 +630,61 @@ def _search_fts(
     Returns:
         검색 결과 딕셔너리 목록
     """
+    direct = _read_fts(
+        _build_fts_query(query),
+        db_path,
+        top_k,
+        date_filter,
+        speaker_filter,
+        meeting_id_filter,
+        strict=strict,
+        label_matches=label_matches,
+    )
+    if (
+        not spelling
+        or date_filter
+        or speaker_filter
+        or meeting_id_filter
+        or label_matches
+        or "'" in query
+        or '"' in query
+        or top_k <= 0
+    ):
+        return direct
+    from core.correction_memory import as_queried
+
+    # 대체 표기는 연산자로 해석하지 않고 한 구절로만 찾는다. 기존 후보끼리의
+    # 순서는 유지하고 실제로 승인된 표기가 있는 출처만 확장 검색의 순위에 넣는다.
+    variants = dict.fromkeys('"' + link.variant.replace('"', '""') + '"' for link in spelling)
+    expanded = " OR ".join(filter(None, [_build_fts_query(query), *variants]))
+    extra = _read_fts(expanded, db_path, top_k, strict=strict)
+    additions = [
+        (rank, row)
+        for rank, row in enumerate(extra)
+        if as_queried(row["text"], spelling) != row["text"]
+    ]
+    expanded_ids = {row["chunk_id"] for _, row in additions}
+    combined = [row for row in direct if row["chunk_id"] not in expanded_ids]
+    for rank, row in additions:
+        combined.insert(rank, row)
+    # 적어도 하나의 원문 일치 결과를 남겨 짧은 원문 검색의 우선순위를 보장한다.
+    if direct and direct[0] not in combined[:top_k]:
+        combined[top_k - 1] = direct[0]
+    return combined[:top_k]
+
+
+def _read_fts(
+    fts_query: str,
+    db_path: Path,
+    top_k: int,
+    date_filter: str | None = None,
+    speaker_filter: str | None = None,
+    meeting_id_filter: str | None = None,
+    *,
+    strict: bool,
+    label_matches: Callable[[str, str], bool] | None = None,
+) -> list[dict[str, Any]]:
+    """전문 검색 식과 필터를 바인딩하여 읽기 전용 연결에서 실행한다."""
     try:
         if not db_path.is_file():
             if strict:
@@ -609,7 +706,6 @@ def _search_fts(
                 return []
 
             # FTS5 MATCH 쿼리 구성
-            fts_query = _build_fts_query(query)
             if not fts_query:
                 return []
 
@@ -704,7 +800,8 @@ def _build_fts_query(query: str) -> str:
         return ""
 
     # 공백으로 분리된 단어를 OR로 연결
-    words = cleaned.split()
+    # FTS5가 대문자 연산자로 해석하지 않도록 같은 토큰의 소문자 형태를 쓴다.
+    words = [w.lower() if w in {"AND", "OR", "NOT"} else w for w in cleaned.split()]
     if not words:
         return ""
 
@@ -955,6 +1052,16 @@ class HybridSearchEngine:
             if speaker_label_filter
             else {}
         )
+        from core.correction_memory import spelling_links
+
+        spelling: Spellings = ()
+        keyword_options: _KeywordOptions = {}
+        if label_options:
+            keyword_options["label_matches"] = label_options["label_matches"]
+        if not (date_filter or speaker_filter or meeting_id_filter or speaker_label_filter):
+            spelling = await asyncio.to_thread(spelling_links, self._config, query)
+            if spelling:
+                keyword_options["spelling"] = spelling
 
         vector_task = asyncio.to_thread(
             _search_vector,
@@ -976,7 +1083,7 @@ class HybridSearchEngine:
             speaker_filter,
             meeting_id_filter,
             strict=True,
-            **label_options,
+            **keyword_options,
         )
         outcomes = await asyncio.gather(vector_task, fts_task, return_exceptions=True)
         source_errors: dict[str, str] = {}
@@ -1007,6 +1114,8 @@ class HybridSearchEngine:
             rrf_k=self._rrf_k,
             top_k=effective_top_k,
             query=query,
+            spelling=spelling,
+            speaker_label_filter=speaker_label_filter,
             meeting_id_filter=meeting_id_filter,
             date_filter=date_filter,
             speaker_filter=speaker_filter,

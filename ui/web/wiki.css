@@ -55,6 +55,7 @@
 .wiki-search-wrapper {
   position: relative;
   flex: 1;
+  min-width: 0;
   max-width: 480px;
 }
 
@@ -355,6 +356,7 @@
 
 .wiki-preview-empty-desc {
   font-size: 13px;
+  color: var(--text-secondary);
   margin: 0;
 }
 
@@ -1118,6 +1120,25 @@
 }
 
 /* WikiView 반응형 — 모바일에서 트리 축소 */
+@media (max-width: 420px) {
+  /* 자원 표시줄이 사라지면 상단의 메뉴와 홈·테마 버튼 자리를 비워 둔다. */
+  .wiki-header {
+    padding: 12px 108px 12px 56px;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .wiki-header-spacer {
+    display: none;
+  }
+  .wiki-health-badge {
+    margin-left: auto;
+    flex-shrink: 0;
+  }
+  .wiki-search-wrapper {
+    min-width: min(100%, 130px);
+  }
+}
+
 @media (max-width: 640px) {
   .wiki-tabs {
     padding: 0 12px;

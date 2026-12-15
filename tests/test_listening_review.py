@@ -45,6 +45,20 @@ def cfg(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AppConfig:
         ("시연은 10일", "시연은 10시"),
         ("변경이 가능합니다.", "변경이 불가능합니다."),
         ("이번 달 10만원", "이번 달 10억원"),
+        ("오픈을 할 수도 있습니다.", "오픈을 하겠습니다."),
+        ("담당자는 민수입니다.", "담당자는 민지입니다."),
+        ("이번 건은 김민수 님이 맡습니다.", "이번 건은 박민지 님이 맡습니다."),
+        ("기획팀에서 개발팀으로 이관합니다.", "운영팀에서 개발팀으로 이관합니다."),
+        ("소속은 새봄입니다.", "소속은 한빛입니다."),
+        ("배포는 잠정 확정입니다.", "배포는 확정입니다."),
+        ("지금은 검토 중입니다.", "지금은 검토했습니다."),
+        ("진행 중입니다.", "진행했습니다."),
+        ("적용을 제안합니다.", "적용합니다."),
+        ("잠시 보류합니다.", "철회합니다."),
+        ("민수가 진행합니다.", "민지가 진행합니다."),
+        ("담당자를 민수에서 지수로 바꿉니다.", "담당자를 민수에서 현우로 바꿉니다."),
+        ("우리 회사는 새봄입니다.", "우리 회사는 한빛입니다."),
+        ("새봄에서 주관합니다.", "한빛에서 주관합니다."),
     ],
 )
 def test_meaning_is_not_a_spelling(before: str, after: str) -> None:
@@ -82,7 +96,9 @@ def test_reasons_require_evidence_and_current_source() -> None:
         {"start": 5, "end": 6, "avg_logprob": float("nan")},
     ]
     requests = listening_requests(source, {4: 5}, segments, -1)
-    assert set(requests) == {1, 2, 3, 4}
+    assert set(requests) == {1, 2, 3, 4, 5}
+    assert "두 녹음" in requests[4] and requests[4] == requests[5]
+    assert 5 not in listening_requests(source, {}, segments, -1)
     assert "신뢰도" in requests[1] and "의미" in requests[3]
     mark_reviewed(source, 3, "일정이 미정입니다.")
     assert 3 not in listening_requests(source, {}, [], -1)

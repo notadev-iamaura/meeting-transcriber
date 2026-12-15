@@ -1401,6 +1401,7 @@ class TranscriptResponse(BaseModel):
     echo_folds: list[TranscriptUtteranceItem] = Field(default_factory=list)
     mic_echo_number_disagreements: dict[int, int] = Field(default_factory=dict)
     listening_requests: dict[int, str] = Field(default_factory=dict)
+    held_candidates: dict[int, str] = Field(default_factory=dict)
     listened: list[int] = Field(default_factory=list)
     vocabulary_suggestions: list[VocabularyCorrection] = Field(default_factory=list)
 
@@ -1418,6 +1419,7 @@ class SummaryResponse(BaseModel):
     """
 
     markdown: str
+    decision_warnings: list[dict[str, Any]] = Field(default_factory=list)
     meeting_id: str
     num_speakers: int = 0
     speakers: list[str] = Field(default_factory=list)
@@ -3356,6 +3358,7 @@ async def get_transcript(
             else MicEchoReview()
         )
         requests: dict[int, str] = {}
+        held: dict[int, str] = {}
         listened: list[int] = []
         if (
             not readonly
@@ -3363,7 +3366,7 @@ async def get_transcript(
             and job.status == "completed"
             and not getattr(job, "audio_expired_at", "")
         ):
-            from core.listening_review import listening_requests, review_for
+            from core.listening_review import held_candidates, listening_requests, review_for
 
             def _review_rows() -> tuple[dict[int, str], list[int]]:
                 try:
@@ -3387,6 +3390,37 @@ async def get_transcript(
                 ), [i for i in range(len(utterances)) if review_for(data, i)]
 
             requests, listened = await asyncio.to_thread(_review_rows)
+            if data:
+                held = held_candidates(data)
+                if (
+                    isinstance(data.get("repeat_proofs"), dict)
+                    and data["repeat_proofs"]
+                    and requests
+                ):
+                    from api.routers.transcription_models import require_loopback_server
+                    from core.correction_memory import current_suggestions
+                    from core.listening_review import REPEAT_PROMPT
+
+                    try:
+                        require_loopback_server(config, request, feature_label="이전 검수 후보")
+                    except HTTPException as exc:
+                        if exc.status_code != 403:
+                            raise
+                    else:
+                        suggestions = await asyncio.to_thread(
+                            current_suggestions, config, meeting_id, data
+                        )
+                        for index, reason in list(requests.items()):
+                            if (
+                                reason == REPEAT_PROMPT
+                                and str(index) in data["repeat_proofs"]
+                                and index not in suggestions
+                            ):
+                                del requests[index]
+                        for index, suggestion in suggestions.items():
+                            if index in requests and index not in held:
+                                held[index] = suggestion
+                                requests[index] += " 이전에 직접 고친 표기를 후보로 표시했어요."
         return TranscriptResponse(
             utterances=utterances,
             meeting_id=meeting_id,
@@ -3411,6 +3445,7 @@ async def get_transcript(
             ],
             mic_echo_number_disagreements=echo_review.number_disagreements,
             listening_requests=requests,
+            held_candidates=held,
             listened=listened,
             self_speaker_revision=hashlib.sha256(raw_candidate.encode()).hexdigest(),
             can_set_self_speaker=(
@@ -3562,8 +3597,11 @@ async def get_summary(
                 detail=f"회의록을 찾을 수 없습니다: {meeting_id}",
             )
 
+        from core.listening_review import decision_warnings
+
         return SummaryResponse(
             markdown=markdown,
+            decision_warnings=await asyncio.to_thread(decision_warnings, config, meeting_id),
             meeting_id=meeting_id,
             num_speakers=meta.get("num_speakers", 0),
             speakers=meta.get("speakers", []),
@@ -3740,6 +3778,7 @@ class VocabularyEditContext(BaseModel):
     utterance_index: int = Field(ge=0)
     before_text: str = Field(max_length=10000)
     listened: bool = Field(default=False, strict=True)
+    elapsed_ms: int | None = Field(default=None, strict=True, ge=1, le=3600000)
     expected_revision: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
 
 
@@ -3890,6 +3929,8 @@ async def update_transcript(
             existing.pop("listening_reviews", None)
             existing.pop("spelling_audit", None)
             existing.pop("repeat_checks", None)
+            existing.pop("repeat_proofs", None)
+            existing.pop("context_checks", None)
             existing["num_speakers"] = len(
                 {u["speaker"] for u in new_utterances if u["speaker"] != "UNKNOWN"}
             )
@@ -3941,12 +3982,14 @@ async def update_transcript(
                     "was_corrected": True,
                 }
                 existing.get("listening_reviews", {}).pop(str(index), None)
+                existing.get("repeat_proofs", {}).pop(str(index), None)
                 if not edit.listened:
                     existing.get("spelling_audit", {}).pop(str(index), None)
+                    existing.get("context_checks", {}).pop(str(index), None)
             if edit.listened:
                 from core.listening_review import mark_reviewed
 
-                mark_reviewed(existing, index, edit.before_text)
+                mark_reviewed(existing, index, edit.before_text, edit.elapsed_ms)
         existing["utterances"] = new_utterances
 
         from core.search_revision import meeting_date
@@ -4059,6 +4102,8 @@ async def replace_transcript_pattern(
             if body.find in text:
                 existing.get("listening_reviews", {}).pop(str(index), None)
                 existing.get("spelling_audit", {}).pop(str(index), None)
+                existing.get("repeat_proofs", {}).pop(str(index), None)
+                existing.get("context_checks", {}).pop(str(index), None)
                 new_text = text.replace(body.find, body.replace)
                 change_count = text.count(body.find)
                 total_changes += change_count

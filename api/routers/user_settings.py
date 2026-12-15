@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 
 from api.dependencies import get_config
 from api.routers.transcription_models import require_loopback_server
-from core import correction_memory
+from core import correction_memory, memory_growth
 from core import user_settings as _user_settings
 from core.user_settings import (
     PromptEntry,
@@ -276,6 +276,8 @@ async def get_spelling_memory(request: Request) -> dict[str, Any]:
                 "approved": item.approved,
                 "automatic": item.automatic,
                 "scope": item.scope,
+                "stale": item.stale,
+                "rejected_meetings": item.rejected_meetings,
                 "listened": sum(e.listened for e in item.examples),
                 "sources": [
                     {"meeting_id": e.meeting_id, "start": e.start, "listened": e.listened}
@@ -285,6 +287,68 @@ async def get_spelling_memory(request: Request) -> dict[str, Any]:
             for item in items
         ],
     }
+
+
+class MemoryRollback(BaseModel):
+    """사용자가 보고 있는 변경 한 건과 저장소 버전."""
+
+    change: int = Field(ge=0, strict=True)
+    revision: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class SearchVote(BaseModel):
+    """검색 결과 발급 시점의 토큰을 한 번만 받는다."""
+
+    token: str = Field(pattern=r"^[a-f0-9]{48}$")
+    success: bool = Field(strict=True)
+
+
+@router.get("/vocabulary/memory/insights")
+async def memory_insights(request: Request) -> dict[str, Any]:
+    """검수 지표·결정 충돌·승인 변경을 로컬 사용자에게 보여 준다."""
+    from core.agenda_review import suggestions
+
+    config = get_config(request)
+    require_loopback_server(config, request, feature_label="검수 결과")
+    if not config.correction_memory.enabled:
+        return {"enabled": False}
+    try:
+        return {
+            "enabled": True,
+            "growth": await asyncio.to_thread(memory_growth.dashboard, config),
+            "agenda": await asyncio.to_thread(suggestions, config),
+            "history": await asyncio.to_thread(correction_memory.history, config),
+        }
+    except (OSError, ValueError, UserSettingsError) as exc:
+        raise HTTPException(503, "검수 결과를 확인할 수 없습니다.") from exc
+
+
+@router.post("/vocabulary/memory/rollback")
+async def rollback_memory(request: Request, body: MemoryRollback) -> dict[str, bool]:
+    """근거 검증 후 선택한 표기의 변경 전 상태를 다시 기록한다."""
+    config = get_config(request)
+    require_loopback_server(config, request, feature_label="표기 복원")
+    try:
+        await asyncio.to_thread(correction_memory.rollback, config, body.change, body.revision)
+    except correction_memory.ReviewChangedError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except (OSError, ValueError, UserSettingsError) as exc:
+        raise HTTPException(503, "이력을 복원할 수 없습니다.") from exc
+    return {"saved": True}
+
+
+@router.post("/vocabulary/memory/search-vote")
+async def rate_search(request: Request, body: SearchVote) -> dict[str, bool]:
+    """사용자가 직접 판단한 검색 성공 여부만 저장한다."""
+    config = get_config(request)
+    require_loopback_server(config, request, feature_label="안건 검색 평가")
+    try:
+        await asyncio.to_thread(memory_growth.record_vote, config, body.token, body.success)
+    except (ValueError, FileNotFoundError, KeyError) as exc:
+        raise HTTPException(409, "검색 결과가 변경되었거나 이미 평가했습니다.") from exc
+    except OSError as exc:
+        raise HTTPException(503, "평가를 저장할 수 없습니다.") from exc
+    return {"saved": True}
 
 
 @router.post("/vocabulary/memory")

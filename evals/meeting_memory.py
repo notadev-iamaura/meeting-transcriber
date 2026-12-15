@@ -62,18 +62,27 @@ def observe(cfg: AppConfig, case: dict[str, Any], count: int) -> None:
                 memory.review(cfg, item.key, item.revision, "apply")
 
 
+def _matches_term(term: str, text: str) -> bool:
+    """제품명의 일부가 우연히 포함된 경우를 제외하고 대소문자도 대조한다."""
+    return any(m[0] == term for m in memory._word(term).finditer(text))
+
+
 def compare(cfg: AppConfig, case: dict[str, Any], mode: str = "replay") -> dict[str, Any]:
     """같은 평가 회의에서 문자·어절 오류와 제품 표기 실패를 별도로 센다."""
     errors = chars = word_errors = words = exact = spoiled = samples = diffs = 0
+    requests = sentences = 0
     for i in range(case["history"], len(case["asr"])):
         asr = case["asr"][i]
         _, rules = memory.correction_plan(cfg, f"meeting_202601{i + 1:02d}_130000", [asr])
+        pending = memory.uncertain_occurrences(rules, asr) if mode == "replay" else {}
         for j, (term, raw) in enumerate(zip(case["terms"], asr, strict=True)):
             key = f"{i + 1}-{j + 1}"
             truth = case["templates"][i].replace("{}", term)
             baseline = case["unassisted"].get(key, raw)
             if mode == "replay":
-                output = memory.apply_verified(rules, raw, baseline)
+                hold = memory.blocked_context_change(rules, raw, baseline)
+                output = raw if hold else memory.apply_verified(rules, raw, baseline)
+                requests += hold or str(j) in pending
             else:
                 output = case.get(mode, {}).get(key, raw)
             diffs += output != case["verified"].get(key, raw)
@@ -82,8 +91,9 @@ def compare(cfg: AppConfig, case: dict[str, Any], mode: str = "replay") -> dict[
             errors += round(metric.cer * metric.reference_chars)
             words += metric.reference_words
             word_errors += round(metric.wer * metric.reference_words)
-            exact += term in output
-            spoiled += term in baseline and term not in output
+            exact += _matches_term(term, output)
+            spoiled += _matches_term(term, baseline) and not _matches_term(term, output)
+            sentences += truth == output
             samples += 1
     return dict(
         chars=chars,
@@ -93,6 +103,8 @@ def compare(cfg: AppConfig, case: dict[str, Any], mode: str = "replay") -> dict[
         exact=exact,
         samples=samples,
         spoiled=spoiled,
+        context_review=requests,
+        exact_sentences=sentences,
         diffs_vs_recorded=diffs,
     )
 

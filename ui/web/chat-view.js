@@ -738,6 +738,34 @@
                 });
             });
             actions.appendChild(copyBtn);
+            if (data.vote_token) {
+                var feedback = document.createElement("span");
+                feedback.className = "agenda-feedback";
+                var label = document.createElement("span");
+                label.textContent = "찾던 안건인가요?";
+                label.setAttribute("role", "status");
+                feedback.appendChild(label);
+                [true, false].forEach(function (success) {
+                    var rate = document.createElement("button");
+                    rate.type = "button";
+                    rate.className = "btn-copy";
+                    rate.textContent = success ? "찾았어요" : "못 찾았어요";
+                    rate.addEventListener("click", async function () {
+                        var buttons = feedback.querySelectorAll("button");
+                        buttons.forEach(function (b) { b.disabled = true; });
+                        try {
+                            await App.apiPost("/vocabulary/memory/search-vote", {token: data.vote_token, success: success});
+                            feedback.replaceChildren(label);
+                            label.textContent = success ? "찾았어요 · 평가 저장됨" : "못 찾았어요 · 평가 저장됨";
+                        } catch (e) {
+                            label.textContent = e.message || "평가를 저장하지 못했어요.";
+                            buttons.forEach(function (b) { b.disabled = false; });
+                        }
+                    });
+                    feedback.appendChild(rate);
+                });
+                actions.appendChild(feedback);
+            }
             body.appendChild(actions);
 
             msg.appendChild(avatar);

@@ -548,6 +548,8 @@ def test_mic_echo_review_fold_search_and_original(page: Page, test_base_dir: Pat
 def test_audio_retention_settings_persist_and_retry(page: Page) -> None:
     """실패한 삭제 설정을 재시도하고 다른 창에서 끈 정책을 덮어쓰지 않는다."""
     setting = "lifecycle_audio_retention_enabled"
+    catalog: list[Route] = []
+    page.route("**/api/transcription-models", lambda route: catalog.append(route), times=1)
     page.goto(f"{BASE_URL}/app/settings")
     toggle = page.get_by_role("checkbox", name="녹음 45일 후 음성 자동 삭제")
     expect(toggle).to_be_enabled()
@@ -556,13 +558,26 @@ def test_audio_retention_settings_persist_and_retry(page: Page) -> None:
     page.locator('label[for="settingsAudioRetention"]').click()
     expect(toggle).to_be_checked()
     save = page.get_by_role("button", name="변경사항 저장")
+    # 보관 정책을 먼저 바꿔도 아직 기본 모델을 확인할 수 없으면 PUT을 보내지 않는다.
+    expect(save).to_be_disabled(timeout=2000)
+    assert len(catalog) == 1
+    catalog.pop().continue_()
+    expect(save).to_be_enabled()
     page.route("**/api/settings", lambda route: route.fulfill(status=503), times=1)
-    save.click()
+    with page.expect_response(
+        lambda r: r.request.method == "PUT" and r.url.endswith("/api/settings"), timeout=7000
+    ) as failed:
+        save.click()
+    assert failed.value.status == 503
     expect(page.locator("#settingsSaveStatus")).to_contain_text("저장 실패")
     expect(toggle).to_be_enabled()
     expect(toggle).to_be_checked()
     assert page.request.get(f"{BASE_URL}/api/settings").json()[setting] is False
-    save.click()
+    with page.expect_response(
+        lambda r: r.request.method == "PUT" and r.url.endswith("/api/settings"), timeout=7000
+    ) as retried:
+        save.click()
+    assert retried.value.ok
     expect(page.locator("#settingsSaveStatus")).to_contain_text("저장 완료")
     page.reload()
     expect(toggle).to_be_checked()

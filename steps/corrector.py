@@ -35,10 +35,23 @@ from core.llm_backend import (
 )
 from core.model_manager import ModelLoadManager, await_native_inference, get_model_manager
 from core.user_settings import build_corrector_snapshot
+from core.verbatim_guard import verbatim_risk
 from steps.merger import MergedResult, MergedUtterance
 
 logger = logging.getLogger(__name__)
-_HELD_REASONS = {"semantic_review_hold", "numeric_changed", "negation_changed"}
+_HELD_REASONS = {
+    "verbatim_review_hold",
+    "semantic_review_hold",
+    "context_review_hold",
+    "numeric_changed",
+    "negation_changed",
+}
+_DISPLAY_REASONS = _HELD_REASONS | {
+    "destructive_shortening",
+    "destructive_length_ratio",
+    "generic_short_rewrite",
+    "unexpected_expansion",
+}
 
 # 폴백 시스템 프롬프트 (사용자 설정 저장소 로드 실패 시에만 사용)
 # 정상 경로에서는 core.user_settings.build_corrector_snapshot()이 반환하는
@@ -136,6 +149,7 @@ class CorrectionFailure:
     index: int
     reason: str
     source_sha256: str
+    candidate: str | None = None
 
 
 @dataclass
@@ -159,6 +173,8 @@ class CorrectedResult:
     echo_folds: list[dict[str, Any]] = field(default_factory=list)
     spelling_audit: dict[str, dict[str, str]] = field(default_factory=dict)
     repeat_checks: dict[str, str] = field(default_factory=dict)
+    repeat_proofs: dict[str, str] = field(default_factory=dict)
+    context_checks: dict[str, dict[str, str]] = field(default_factory=dict)
 
     @property
     def failed_indices(self) -> list[int]:
@@ -205,11 +221,16 @@ class CorrectedResult:
             "audio_path": self.audio_path,
             "total_corrected": self.total_corrected,
             "total_failed": self.total_failed,
-            "correction_failures": [asdict(item) for item in self.correction_failures],
+            "correction_failures": [
+                {k: v for k, v in asdict(item).items() if v is not None}
+                for item in self.correction_failures
+            ],
             "failure_tracking_complete": self.failure_tracking_complete,
             **({"echo_folds": self.echo_folds} if self.echo_folds else {}),
             **({"spelling_audit": self.spelling_audit} if self.spelling_audit else {}),
             **({"repeat_checks": self.repeat_checks} if self.repeat_checks else {}),
+            **({"repeat_proofs": self.repeat_proofs} if self.repeat_proofs else {}),
+            **({"context_checks": self.context_checks} if self.context_checks else {}),
         }
 
     def save_checkpoint(self, output_path: Path) -> None:
@@ -250,6 +271,8 @@ class CorrectedResult:
             echo_folds=data.get("echo_folds", []),
             spelling_audit=data.get("spelling_audit", {}),
             repeat_checks=data.get("repeat_checks", {}),
+            repeat_proofs=data.get("repeat_proofs", {}),
+            context_checks=data.get("context_checks", {}),
             correction_failures=[
                 CorrectionFailure(**item) for item in data.get("correction_failures", [])
             ],
@@ -297,7 +320,8 @@ def _validate_retry_failures(
             or not re.fullmatch(
                 r"(?:backend_failure|missing_number|invalid_response|empty_candidate|"
                 r"destructive_shortening|destructive_length_ratio|generic_short_rewrite|"
-                r"unexpected_expansion|numeric_changed|negation_changed|semantic_review_hold|"
+                r"unexpected_expansion|numeric_changed|negation_changed|semantic_review_hold|context_review_hold|"
+                r"verbatim_review_hold|"
                 r"line_merge_with_\d+|line_shift_to_\d+)",
                 failure.reason,
             )
@@ -424,6 +448,7 @@ def _find_suspicious_correction_reason(
     *,
     idx: int,
     candidate: str,
+    preserve_spoken_length: bool = False,
 ) -> str | None:
     """LLM 교정 결과가 원문 계약을 깨는지 보수적으로 판정한다.
 
@@ -431,6 +456,7 @@ def _find_suspicious_correction_reason(
         batch: 같은 LLM 요청에 들어간 발화 배치
         idx: 1부터 시작하는 발화 번호
         candidate: LLM이 반환한 보정문
+        preserve_spoken_length: 한글 음절 수가 달라진 교정을 원음 검수로 보낼지 여부
 
     Returns:
         의심 사유. 안전해 보이면 None.
@@ -499,9 +525,12 @@ def _find_suspicious_correction_reason(
         return f"line_shift_to_{best_other_idx}"
 
     from core.listening_review import facts_changed
+    from core.spelling_context import blocked_rewrite
 
-    if facts_changed(original, candidate):
+    if facts_changed(original, candidate) or blocked_rewrite(original, candidate):
         return "semantic_review_hold"
+    if verbatim_risk(original, candidate, preserve_spoken_length=preserve_spoken_length):
+        return "verbatim_review_hold"
     return None
 
 
@@ -760,6 +789,10 @@ class Corrector:
                         batch,
                         idx=idx,
                         candidate=corrected_text,
+                        preserve_spoken_length=(
+                            isinstance(getattr(self, "_config", None), AppConfig)
+                            and self._config.correction_memory.preserve_spoken_length
+                        ),
                     )
                     if suspicious_reason is not None:
                         logger.warning(
@@ -791,7 +824,12 @@ class Corrector:
 
             if failure_reason is not None and failure_details is not None:
                 failure_details.append(
-                    CorrectionFailure(i, failure_reason, correction_source_sha256(utterance))
+                    CorrectionFailure(
+                        i,
+                        failure_reason,
+                        correction_source_sha256(utterance),
+                        corrections.get(idx) if failure_reason in _DISPLAY_REASONS else None,
+                    )
                 )
 
             results.append(
@@ -994,7 +1032,13 @@ class Corrector:
                 if local in rejected:
                     reason = reason or rejected[local].reason
                 if reason is not None:
-                    unresolved[issue.index] = replace(issue, reason=reason)
+                    unresolved[issue.index] = replace(
+                        issue,
+                        reason=reason,
+                        candidate=corrections.get(local + 1)
+                        if reason in _DISPLAY_REASONS
+                        else None,
+                    )
                     continue
                 utterances[issue.index] = candidate
                 del unresolved[issue.index]
@@ -1007,6 +1051,8 @@ class Corrector:
             echo_folds=corrected.echo_folds,
             spelling_audit=corrected.spelling_audit,
             repeat_checks=corrected.repeat_checks,
+            repeat_proofs=corrected.repeat_proofs,
+            context_checks=corrected.context_checks,
             correction_failures=[unresolved[index] for index in sorted(unresolved)],
         )
 
@@ -1109,19 +1155,36 @@ class Corrector:
 
         logger.info(f"배치 수: {len(batches)}")
 
-        from core.correction_memory import Pattern, apply_verified, correction_plan, repeat_checks
+        from core.correction_memory import (
+            Pattern,
+            RepeatSuggestion,
+            _digest,
+            apply_verified,
+            blocked_context_change,
+            correction_plan,
+            repeat_checks,
+            uncertain_occurrences,
+        )
         from core.listening_review import application_proof
+        from core.spelling_semantics import resolve_contexts
 
         hints = [""] * len(batches)
         rules: list[Pattern] = []
         checks: dict[str, str] = {}
+        suggestions: dict[int, RepeatSuggestion] = {}
+        contexts: dict[str, dict[str, str]] = {}
         if meeting_id and isinstance(self._config, AppConfig):
+            texts = [u.text for u in merged.utterances]
             checks = await asyncio.to_thread(
-                repeat_checks, self._config, meeting_id, [u.text for u in merged.utterances]
+                repeat_checks, self._config, meeting_id, texts, suggestions=suggestions
             )
             hints, rules = await asyncio.to_thread(
                 correction_plan, self._config, meeting_id, [[u.text for u in b] for b in batches]
             )
+            if rules:
+                rules = await resolve_contexts(self._config, self._manager, rules, texts)
+                contexts = await asyncio.to_thread(uncertain_occurrences, rules, texts)
+                checks.update({i: _digest(texts[int(i)]) for i in contexts})
 
         all_corrected: list[CorrectedUtterance] = []
         total_corrected = 0
@@ -1153,6 +1216,19 @@ class Corrector:
                         for i, row in enumerate(batch_result.utterances):
                             if i not in held:
                                 before = row.text
+                                if blocked_context_change(rules, row.original_text, before):
+                                    batch_result.correction_failures.append(
+                                        CorrectionFailure(
+                                            i,
+                                            "context_review_hold",
+                                            correction_source_sha256(batch[i]),
+                                            before,
+                                        )
+                                    )
+                                    batch_result.total_failed += 1
+                                    row.text = row.original_text
+                                    row.was_corrected = False
+                                    continue
                                 row.text = apply_verified(rules, row.original_text, row.text)
                                 if before != row.text:
                                     row.was_corrected = row.text != row.original_text
@@ -1177,6 +1253,7 @@ class Corrector:
         except Exception as e:
             raise CorrectionError(f"보정 처리 중 오류 발생: {e}") from e
 
+        failed = {issue.index for issue in all_failures}
         result = CorrectedResult(
             utterances=all_corrected,
             num_speakers=merged.num_speakers,
@@ -1186,6 +1263,16 @@ class Corrector:
             correction_failures=all_failures,
             spelling_audit=audit,
             repeat_checks=checks,
+            repeat_proofs={
+                str(i): suggestion.proof(meeting_id, i, all_corrected[i].to_dict())
+                for i, suggestion in suggestions.items()
+                if meeting_id
+                and i not in failed
+                and str(i) not in contexts
+                and str(i) not in audit
+                and not all_corrected[i].was_corrected
+            },
+            context_checks=contexts,
             echo_folds=merged.echo_folds,
         )
 

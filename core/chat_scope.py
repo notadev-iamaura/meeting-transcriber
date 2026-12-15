@@ -41,6 +41,61 @@ _ENGLISH_AUXILIARY = re.compile(
 
 DECISION_FIELDS = r"방식|기준|대상|지역|수단|정책|채널|플랫폼|모델"
 
+_LIFECYCLE = {
+    "first": r"(?:처음|최초로?|첫)\s*(?:나온|나왔|제안|언급|논의|등장).*(?:언제|시점|날짜|회의)|언제\s*(?:처음|최초로?)\s*(?:나온|나왔|제안|언급|논의|등장)",
+    "compare": r"(?:처음|최초|초기|첫)\s*(?:결정|합의).*(?:지금|현재|마지막|최근|최종).*(?:다르|달라|변경|바뀌|차이|비교)",
+    "why": r"왜\s*.*(?:번복|철회|취소|바꿨|뒤집)|(?:번복|철회|취소|변경)(?:한|된)?\s*(?:이유|사유|원인)",
+    "latest": r"(?:마지막|최근|최종)(?:으로|에)?\s*(?:합의|결정|확정)(?:한|된|은|이| 내용| 사항|이 뭐|을 알려)",
+    "open": r"(?:아직\s*)?(?:결정되지\s*않은|결정이?\s*안\s*된|미결(?:정)?|미확정|미정인)\s*(?:부분|사항|항목|안건|내용|과제)",
+    "silent": r"(?:지난번|지난\s*회의|이전\s*회의|하기로).*(?:이후|다음|그\s*뒤).*(?:언급|소식|후속).*(?:없|않)",
+    "timeline": r"(?:안건\s*)?(?:생애\s*주기|변천사|타임라인|진행\s*이력|논의\s*(?:과정|흐름|이력)|결정\s*과정|변화\s*과정)",
+}
+
+
+def _can_be_particle(word: str) -> bool:
+    """‘페이’의 이, ‘추가’의 가처럼 낱말 끝에 붙은 음절을 조사로 오인하지 않는다."""
+    if len(word) < 3 or word[-1] not in "의은는이가을를":
+        return False
+    if word[-1] == "의" or not "가" <= word[-2] <= "힣":
+        return True
+    has_final = (ord(word[-2]) - ord("가")) % 28 != 0
+    return has_final == (word[-1] in "은이을")
+
+
+def history_qualifiers(topic: str) -> tuple[str, ...]:
+    """일반 검색에서 잘리기 쉬운 제품명과 한 글자 구분자를 회의 이력에 보존한다."""
+    return tuple(
+        word
+        for word in topic.split()
+        if re.fullmatch(rf"(?:[A-Za-z가-힣0-9]|{DECISION_FIELDS}|담당자|예산)", word)
+        or (len(word) > 2 and word.endswith("이") and not _can_be_particle(word))
+    )
+
+
+def lifecycle_intent(query: str) -> tuple[str, str] | None:
+    """명시적인 안건 이력 질문에서 안건명과 의도를 분리한다. 빈 주제는 직전 대화가 필요하다."""
+    text = unicodedata.normalize("NFC", query).strip()
+    if re.search(r"(?:위키|wiki|meeting_\d)", text, re.I) or _MEETING_DATE.search(text):
+        return None
+    for kind, pattern in _LIFECYCLE.items():
+        match = re.search(pattern, text)
+        if not match:
+            continue
+        prefix = text[: match.start()].strip(" ,:‘’“”")
+        prefix = re.sub(r"(?:에\s*대해(?:서)?|에\s*관해|에서|관련)$", "", prefix).strip()
+        tail = prefix.split()[-1] if prefix else ""
+        if _can_be_particle(tail):
+            prefix = prefix[:-1].strip()
+        prefix = re.sub(
+            r"(?:^|\s)(?:이|그|해당|기존)?\s*(?:안건|건|주제|결정|관련|논의)$", "", prefix
+        ).strip()
+        if kind == "why" and not prefix:
+            subject = re.search(r"왜\s+(.+?)(?:을|를|의\s*결정을)\s*(?:번복|철회|변경|취소)", text)
+            if subject and subject[1] not in ("기존 결정", "결정", "이 결정", "그 결정"):
+                prefix = subject[1]
+        return kind, prefix if 2 <= len(prefix) <= 90 else ""
+    return None
+
 
 def change_history_topic(query: str) -> str | None:
     """일정이나 결정의 변경 이력을 직접 물었을 때 대상 업무를 돌려준다."""

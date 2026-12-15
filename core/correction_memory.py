@@ -9,14 +9,15 @@ import math
 import os
 import re
 import threading
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import date, datetime
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from config import AppConfig
 from core import user_settings
@@ -24,6 +25,8 @@ from core.agenda_records import current_source, reviewed_source, spelling_index
 from core.io_utils import _open_directory_no_follow, atomic_write_json_pinned, read_text_no_follow
 from core.listening_review import facts_changed, review_for
 from core.reindex_recovery import _configured_storage_root
+from core.search_revision import meeting_date
+from core.spelling_context import allows_context, context_words, local_clause
 from core.vocabulary_suggestions import suggest_vocabulary_edits
 
 logger = logging.getLogger(__name__)
@@ -59,7 +62,12 @@ def _safe_name(value: str) -> bool:
 def _pairs(row: dict[str, Any]) -> Iterable[tuple[str, str]]:
     """수량·업무 상태와 고유명사 교정을 구별한다."""
     before, after = row.get("original_text"), row.get("text")
-    if not isinstance(before, str) or not isinstance(after, str) or before == after:
+    if (
+        not isinstance(before, str)
+        or not isinstance(after, str)
+        or before == after
+        or facts_changed(before, after)
+    ):
         return
     for edit in suggest_vocabulary_edits(before, after):
         a, b = edit.alias, edit.term
@@ -87,7 +95,8 @@ def spelling_refs(
         for alias, _ in _pairs(row):
             refs[_digest(alias.casefold())].append(i)
         if source:
-            for key in review_for(source, i).get("rejected", {}):
+            feedback = review_for(source, i)
+            for key in feedback.get("rejected", {}).keys() | feedback.get("kept", {}).keys():
                 refs[key].append(i)
     return dict(refs)
 
@@ -100,6 +109,9 @@ class Example:
     start: float
     proof: str
     listened: bool
+    day: str = ""
+    context: frozenset[str] = field(default_factory=frozenset, repr=False)
+    confirmed_context: bool = False
 
 
 @dataclass(frozen=True)
@@ -115,6 +127,12 @@ class Pattern:
     approved: bool
     automatic: bool
     scope: str
+    stale: bool = False
+    rejected_meetings: int = 0
+    cues: frozenset[str] = field(default_factory=frozenset, repr=False)
+    keep_cues: frozenset[str] = field(default_factory=frozenset, repr=False)
+    # 이 교정 실행에서만 사용하는 절별 판정이다. 검수 근거로 저장하지 않는다.
+    semantic_contexts: frozenset[str] = field(default_factory=frozenset, repr=False)
 
 
 class ReviewChangedError(ValueError):
@@ -129,21 +147,126 @@ class _Decision(BaseModel):
     proofs: list[str]
     automatic: bool = False
     scope: str = ""
+    disabled: bool = False
+    sources: list[str] = Field(default_factory=list)
+
+
+class _Change(BaseModel):
+    """전사·용어 원문을 복제하지 않고 각 판정의 이전 값만 남긴다."""
+
+    at: str
+    key: str
+    action: str
+    before: _Decision | None
+    after: _Decision | None
+
+
+class _Store(BaseModel):
+    """현재 상태와 변경 이력을 한 번의 원자적 저장으로 게시한다."""
+
+    decisions: dict[str, _Decision]
+    history: list[_Change]
 
 
 def _review_path(config: AppConfig) -> Path:
     return Path(config.paths.base_dir).expanduser().absolute() / "user_data" / "spellings.json"
 
 
-def _reviews(config: AppConfig) -> dict[str, _Decision]:
+def _store(config: AppConfig) -> _Store:
     """표기와 근거의 지문만 읽는다. 손상된 승인 파일은 갱신하지 않는다."""
     try:
         data = json.loads(read_text_no_follow(_review_path(config)))
     except FileNotFoundError:
-        return {}
+        return _Store(decisions={}, history=[])
     if not isinstance(data, dict):
         raise ValueError("표기 검토 기록 형식이 잘못되었습니다.")
-    return {k: _Decision.model_validate(v) for k, v in data.items()}
+    if "decisions" in data:
+        return _Store.model_validate(data)
+    return _Store(decisions={k: _Decision.model_validate(v) for k, v in data.items()}, history=[])
+
+
+def _reviews(config: AppConfig) -> dict[str, _Decision]:
+    return _store(config).decisions
+
+
+def _record(store: _Store, key: str, action: str, after: _Decision | None) -> None:
+    """한 표기의 변경만 기록해 다른 표기의 이후 결정을 보존한다."""
+    store.history.append(
+        _Change(
+            at=datetime.now().astimezone().isoformat(timespec="seconds"),
+            key=key,
+            action=action,
+            before=store.decisions.get(key),
+            after=after,
+        )
+    )
+    if after is None:
+        store.decisions.pop(key, None)
+    else:
+        store.decisions[key] = after
+
+
+def history(config: AppConfig) -> dict[str, Any]:
+    """검토 화면에 근거 지문과 범위 문자열을 노출하지 않는다."""
+    store = _store(config)
+    return {
+        "revision": _digest(store.model_dump()),
+        "changes": [
+            {
+                "id": i,
+                "at": item.at,
+                "key": item.key,
+                "action": item.action,
+                "previous": "review"
+                if not item.before
+                else "disabled"
+                if item.before.disabled
+                else "dismissed"
+                if not item.before.proofs
+                else "apply"
+                if item.before.automatic
+                else "approve",
+                "restorable": item.before != store.decisions.get(item.key),
+            }
+            for i, item in reversed(list(enumerate(store.history)))
+        ],
+    }
+
+
+def rollback(config: AppConfig, change: int, revision: str) -> None:
+    """되돌리기도 새 이력으로 남긴다. 근거가 사라진 승인은 부활시키지 않는다."""
+    with _lock:
+        store = _store(config)
+        if (
+            not config.correction_memory.enabled
+            or revision != _digest(store.model_dump())
+            or not 0 <= change < len(store.history)
+        ):
+            raise ReviewChangedError("검토 이력이 변경됐습니다. 새로고침해 주세요.")
+        entry = store.history[change]
+        decision = entry.before
+        if decision == store.decisions.get(entry.key):
+            raise ReviewChangedError("이미 같은 상태입니다.")
+        if decision and decision.proofs and not decision.disabled:
+            item = next((p for p in patterns(config) if p.key == entry.key), None)
+            if (
+                not item
+                or item.status in {"manual", "conflict", "reverted"}
+                or item.rejected_meetings
+                or len(
+                    {
+                        e.proof
+                        for e in item.examples
+                        if (e.listened or not decision.automatic) and e.proof in decision.proofs
+                    }
+                )
+                < config.correction_memory.min_meetings
+            ):
+                raise ReviewChangedError(
+                    "원음 근거가 부족하거나 충돌해 승인을 복원할 수 없습니다."
+                )
+        _record(store, entry.key, "rollback", decision)
+        atomic_write_json_pinned(_review_path(config), store.model_dump())
 
 
 def _meeting_ids(config: AppConfig) -> list[str]:
@@ -176,7 +299,34 @@ def _matching_keys(texts: Iterable[str], keys: set[str]) -> set[str]:
     return keys.intersection(_digest(word) for word in words)
 
 
-def repeat_checks(config: AppConfig, meeting_id: str, texts: list[str]) -> dict[str, str]:
+@dataclass(frozen=True)
+class RepeatSuggestion:
+    """한 번 직접 고친 표기를 원음 검수에만 제시한다."""
+
+    candidate: str
+    evidence: str
+
+    def proof(self, meeting_id: str, index: int, row: dict[str, Any]) -> str:
+        """제안과 과거 근거, 현재 화자와 구간을 함께 확인한다."""
+        return _digest(
+            meeting_id,
+            index,
+            row.get("speaker"),
+            row.get("start"),
+            row.get("end"),
+            row.get("original_text"),
+            self.evidence,
+            self.candidate,
+        )
+
+
+def repeat_checks(
+    config: AppConfig,
+    meeting_id: str,
+    texts: list[str],
+    *,
+    suggestions: dict[int, RepeatSuggestion] | None = None,
+) -> dict[str, str]:
     """한 번 들으며 고친 표현이 다시 나오면 승인 전에는 한 곳만 질문한다."""
     if not config.correction_memory.enabled:
         return {}
@@ -201,7 +351,10 @@ def repeat_checks(config: AppConfig, meeting_id: str, texts: list[str]) -> dict[
             for item in user_settings.load_vocabulary().terms
             for a in (item.term, *item.aliases)
         }
-        aliases: set[str] = set()
+        aliases: set[tuple[str, str]] = set()
+        proofs: dict[tuple[str, str], list[tuple[str, frozenset[str]]]] = defaultdict(list)
+        targets: dict[str, set[str]] = defaultdict(set)
+        rejected: set[str] = set()
         for mid, (digest, refs) in locations.items():
             positions = {i for k in needed.intersection(refs) for i in refs[k]}
             if not positions:
@@ -211,27 +364,98 @@ def repeat_checks(config: AppConfig, meeting_id: str, texts: list[str]) -> dict[
             except (ValueError, OSError):
                 continue
             for i in positions:
-                if i >= len(source["utterances"]) or not review_for(source, i):
+                if not 0 <= i < len(source["utterances"]) or not (
+                    feedback := review_for(source, i)
+                ):
                     continue
-                for alias, term in _pairs(source["utterances"][i]):
+                row = source["utterances"][i]
+                for field_name in ("rejected", "kept"):
+                    rejected.update(feedback.get(field_name, {}).values())
+                for alias, term in _pairs(row):
+                    targets[alias.casefold()].add(term)
                     if (
                         _digest(alias, term) not in decisions
                         and alias.casefold() not in skip
                         and term.casefold() not in skip
                         and _digest(alias.casefold()) in needed
                     ):
-                        aliases.add(alias)
+                        aliases.add((alias, term))
+                        if suggestions is None or feedback.get("outcome") != "corrected":
+                            continue
+                        raw = row["original_text"]
+                        hit = _word(alias).search(raw)
+                        if (
+                            not hit
+                            or hit[0] != alias
+                            or str(i) in source.get("spelling_audit", {})
+                            or _word(alias).subn(term, raw) != (row["text"], 1)
+                        ):
+                            continue
+                        cues = context_words(local_clause(raw, hit.start()), alias, term)
+                        proofs[alias, term].append((_digest(mid, i, feedback["proof"]), cues))
         checks: dict[str, str] = {}
-        for name in sorted(aliases):
+        offered: dict[int, list[RepeatSuggestion]] = defaultdict(list)
+        for name, term in sorted(aliases):
+            if _digest(name, term) in rejected:
+                continue
             word = _word(name)
             for i, text in enumerate(texts):
-                if word.search(text):
+                if any(
+                    allows_context(name, term, text, m.start(), lookup=True)
+                    for m in word.finditer(text)
+                ):
                     checks[str(i)] = _digest(text)
+                    records = proofs[name, term]
+                    hits = list(word.finditer(text))
+                    if (
+                        records
+                        and len(targets[name.casefold()]) == 1
+                        and len(hits) == 1
+                        and hits[0][0] == name
+                    ):
+                        pos = hits[0].start()
+                        candidate = word.sub(term, text)
+                        supported = sorted(
+                            proof
+                            for proof, cues in records
+                            if cues and allows_context(name, term, text, pos, cues=cues)
+                        )
+                        if supported and not facts_changed(text, candidate):
+                            offered[i].append(RepeatSuggestion(candidate, _digest(supported)))
                     break
+        if suggestions is not None:
+            suggestions.update({i: values[0] for i, values in offered.items() if len(values) == 1})
         return checks
     except (OSError, ValueError, user_settings.UserSettingsError) as exc:
         logger.warning(f"반복 표현의 원음 확인 요청 생략 ({type(exc).__name__})")
         return {}
+
+
+def current_suggestions(
+    config: AppConfig, meeting_id: str, source: dict[str, Any]
+) -> dict[int, str]:
+    """전사 조회 때 검수 근거가 여전히 유효한 후보만 복원한다."""
+    saved = source.get("repeat_proofs")
+    if not isinstance(saved, dict) or not saved:
+        return {}
+    rows = source.get("utterances", [])
+    candidates: dict[int, RepeatSuggestion] = {}
+    texts = [row.get("original_text", row["text"]) for row in rows]
+    checks = repeat_checks(config, meeting_id, texts, suggestions=candidates)
+    result = {}
+    for i, item in candidates.items():
+        key = str(i)
+        row = rows[i]
+        if (
+            row["text"] == row.get("original_text")
+            and not review_for(source, i)
+            and key not in source.get("context_checks", {})
+            and key not in source.get("spelling_audit", {})
+            and checks.get(key) == source.get("repeat_checks", {}).get(key)
+            and item.proof(meeting_id, i, row) == saved.get(key)
+        ):
+            result[i] = item.candidate
+    return result
 
 
 def _evidence(
@@ -240,7 +464,8 @@ def _evidence(
     exclude: str | None,
     reviewed: set[str],
     approved_only: bool,
-    rejected: set[str],
+    rejected: dict[str, set[str]],
+    kept: dict[str, dict[str, str]],
 ) -> dict[tuple[str, str], dict[str, Example]]:
     """서로 다른 회의에 걸친 표기만 재검수하며 중복 색인과 저장 재시도를 한 번만 센다."""
     locations: dict[str, dict[str, set[int]]] = defaultdict(lambda: defaultdict(set))
@@ -272,6 +497,10 @@ def _evidence(
             turns = source["utterances"]
         except (ValueError, OSError):
             continue
+        try:
+            day = meeting_date(config, mid, source)
+        except (ValueError, OSError):
+            day = ""
         for i in sorted(indices):
             if i >= len(turns):
                 continue
@@ -285,7 +514,10 @@ def _evidence(
             ):
                 continue
             feedback = review_for(source, i)
-            rejected.update(feedback.get("rejected", {}).values())
+            for key in feedback.get("rejected", {}).values():
+                rejected[key].add(mid)
+            for key in feedback.get("kept", {}).values():
+                kept[key].setdefault(mid, row["text"])
             for pair in _pairs(row):
                 proof = _digest(
                     mid,
@@ -297,7 +529,22 @@ def _evidence(
                     row["text"],
                 )
                 if mid not in evidence[pair] or (feedback and not evidence[pair][mid].listened):
-                    evidence[pair][mid] = Example(mid, start, proof, bool(feedback))
+                    context: frozenset[str] = frozenset()
+                    if feedback and _digest(pair[0].casefold()) in reviewed:
+                        raw = row["original_text"]
+                        matches = list(_word(pair[0]).finditer(raw))
+                        # 같은 표기가 여러 곳에 있으면 어느 위치를 고친 것인지 단정하지 않는다.
+                        if len(matches) == 1:
+                            context = context_words(local_clause(raw, matches[0].start()), *pair)
+                    evidence[pair][mid] = Example(
+                        mid,
+                        start,
+                        proof,
+                        bool(feedback),
+                        day,
+                        context,
+                        feedback.get("context_pair") == _digest(*pair),
+                    )
     return evidence
 
 
@@ -324,9 +571,15 @@ def patterns(
         }
     if approved_only and not reviewed:
         return []
-    rejected: set[str] = set()
+    rejected: dict[str, set[str]] = defaultdict(set)
+    kept: dict[str, dict[str, str]] = defaultdict(dict)
     evidence = _evidence(
-        config, exclude=exclude, reviewed=reviewed, approved_only=approved_only, rejected=rejected
+        config,
+        exclude=exclude,
+        reviewed=reviewed,
+        approved_only=approved_only,
+        rejected=rejected,
+        kept=kept,
     )
     if not evidence:
         return []
@@ -358,7 +611,11 @@ def patterns(
             status = "manual"
         elif approved == []:
             status = "dismissed"
-        elif key in rejected:
+        elif (decision and decision.disabled) or len(
+            rejected[key]
+        ) >= config.correction_memory.disable_after_meetings:
+            status = "disabled"
+        elif rejected[key]:
             status = "reverted"
         elif len(targets[a]) > 1 or (a != b and b in targets):
             status = "conflict"
@@ -373,11 +630,57 @@ def patterns(
             status = "review"
         if approved_only and status != "active":
             continue
-        revision = _digest(key, proofs, verified, approved, status, automatic, scope)
-        output.append(
-            Pattern(key, alias, term, examples, status, revision, bool(approved), automatic, scope)
+        newest = max((e.day for e in examples), default="")
+        stale = bool(
+            newest
+            and (date.today() - date.fromisoformat(newest)).days
+            >= config.correction_memory.stale_days
         )
-    return sorted(output, key=lambda p: (-len(p.examples), p.alias, p.term))
+        revision = _digest(
+            key,
+            proofs,
+            verified,
+            approved,
+            status,
+            automatic,
+            scope,
+            sorted(rejected[key]),
+            sorted(kept[key].items()),
+        )
+        # 추가로 검수한 문맥은 원래 승인 근거를 대신하지 않는다. 자동 적용 결과도 제외한다.
+        support = Counter(
+            word
+            for example in examples
+            if approved
+            and example.listened
+            and (example.proof in approved or (automatic and example.confirmed_context))
+            for word in example.context
+        )
+        preserve: Counter[str] = Counter()
+        for untouched in kept[key].values():
+            found = list(_word(alias).finditer(untouched))
+            if len(found) == 1:
+                preserve.update(
+                    context_words(local_clause(untouched, found[0].start()), alias, term)
+                )
+        output.append(
+            Pattern(
+                key,
+                alias,
+                term,
+                examples,
+                status,
+                revision,
+                bool(approved),
+                automatic,
+                scope,
+                stale,
+                len(rejected[key]),
+                frozenset(word for word, count in support.items() if count >= threshold),
+                frozenset(word for word, count in preserve.items() if count >= threshold),
+            )
+        )
+    return sorted(output, key=lambda p: (p.stale, -len(p.examples), p.alias, p.term))
 
 
 def review(
@@ -388,7 +691,7 @@ def review(
         item = next((p for p in patterns(config) if p.key == key), None)
         if not item or item.revision != revision:
             raise ReviewChangedError("근거가 변경됐습니다. 다시 확인해 주세요.")
-        data = _reviews(config)
+        store = _store(config)
         if scope and (
             action != "apply"
             or not _safe_name(scope)
@@ -401,22 +704,22 @@ def review(
             proofs = sorted(e.proof for e in item.examples if action != "apply" or e.listened)
             if action == "apply" and len(proofs) < config.correction_memory.min_meetings:
                 raise ReviewChangedError("서로 다른 회의에서 원음을 먼저 확인해 주세요.")
-            data[key] = _Decision(
+            decision = _Decision(
                 alias=_digest(item.alias.casefold()),
                 term=_digest(item.term.casefold()),
                 proofs=proofs if action != "dismiss" else [],
                 automatic=action == "apply",
                 scope=scope,
+                sources=sorted(_digest(e.meeting_id) for e in item.examples if e.proof in proofs),
             )
+            _record(store, key, action, decision)
         elif (action == "pause" and item.approved) or (
             action == "restore" and item.status == "dismissed"
         ):
-            data.pop(key, None)
+            _record(store, key, action, None)
         else:
             raise ReviewChangedError("현재 상태에서는 이 작업을 할 수 없습니다.")
-        atomic_write_json_pinned(
-            _review_path(config), {k: v.model_dump() for k, v in data.items()}
-        )
+        atomic_write_json_pinned(_review_path(config), store.model_dump())
 
 
 def _active(config: AppConfig, texts: Iterable[str], exclude: str | None = None) -> list[Pattern]:
@@ -430,12 +733,59 @@ def _active(config: AppConfig, texts: Iterable[str], exclude: str | None = None)
         return []
 
 
+def _lost_evidence(config: AppConfig, decision: _Decision, present: dict[str, str]) -> bool:
+    """색인 누락·읽기 실패와 실제 원문 삭제·수정을 구별한다."""
+    if not decision.sources:
+        return False
+    for source_id in decision.sources:
+        mid = present.get(source_id)
+        if mid is None:
+            continue
+        try:
+            digest, refs = spelling_index(config, mid)
+            if not digest:
+                return False
+            source = current_source(config, mid, digest)
+            # 같은 오인식의 새 표현도 재검토할 수 있게 보류한다.
+            if refs.get(decision.alias) and source["utterances"]:
+                return False
+        except (ValueError, OSError, KeyError):
+            return False
+    return True
+
+
 def nightly_review(config: AppConfig) -> dict[str, int]:
     """현재 근거로 충돌을 재확인하고, 자동 적용 전후를 들은 문장만 집계한다."""
-    items = patterns(config)
+    if not config.correction_memory.enabled:
+        return dict(pending=0, held=0, improved=0, regressed=0, neither=0)
+    with _lock:
+        items = patterns(config)
+        store = _store(config)
+        previous_count = len(store.history)
+        migrated = False
+        present = {_digest(mid): mid for mid in _meeting_ids(config)}
+        by_key = {p.key: p for p in items}
+        for key, decision in list(store.decisions.items()):
+            item = by_key.get(key)
+            if item and item.status == "disabled" and not decision.disabled:
+                _record(store, key, "disable", decision.model_copy(update={"disabled": True}))
+            elif not item and _lost_evidence(config, decision, present):
+                _record(store, key, "archive", None)
+            elif item and decision.proofs and not decision.sources:
+                # 기존 승인을 읽을 때도 현재 원문과 같은 근거만 새 정리 기준에 연결한다.
+                matching = sorted(
+                    _digest(e.meeting_id) for e in item.examples if e.proof in decision.proofs
+                )
+                if len(matching) == len(decision.proofs):
+                    store.decisions[key] = decision.model_copy(update={"sources": matching})
+                    migrated = True
+        if len(store.history) != previous_count or migrated:
+            atomic_write_json_pinned(_review_path(config), store.model_dump())
     counts = {
         "pending": sum(p.status == "review" for p in items),
-        "held": sum(p.status in {"insufficient", "conflict", "reverted"} for p in items),
+        "held": sum(
+            p.status in {"insufficient", "conflict", "reverted", "disabled"} for p in items
+        ),
         "improved": 0,
         "regressed": 0,
         "neither": 0,
@@ -482,18 +832,44 @@ def _word(value: str) -> re.Pattern[str]:
     return re.compile(r"(?<![\w/-])" + re.escape(value) + r"(?![/-])" + _END, re.IGNORECASE)
 
 
-Spellings = tuple[tuple[str, str], ...]
+@dataclass(frozen=True)
+class SpellingLink:
+    """질문에서 찾은 대체 표기와 원문에서 다시 확인해야 할 문맥을 함께 전달한다."""
+
+    form: str
+    variant: str
+    scope: str = ""
+    cues: frozenset[str] = field(default_factory=frozenset, repr=False)
+    keep_cues: frozenset[str] = field(default_factory=frozenset, repr=False)
+    manual: bool = False
+
+    def alternate(self, topic: str) -> str:
+        return _word(self.form).sub(self.variant, topic)
 
 
-def topic_spellings(config: AppConfig, topic: str) -> Spellings:
+Spellings = tuple[SpellingLink, ...]
+
+
+def _in_scope(rule: Pattern | SpellingLink, text: str, pos: int) -> bool:
+    """프로젝트 제한은 표기 하나마다 원문과 교정문 양쪽에서 확인한다."""
+    return not rule.scope or bool(_word(rule.scope).search(local_clause(text, pos)))
+
+
+def spelling_links(config: AppConfig, topic: str) -> Spellings:
     """질문 속 용어별로 활성 용어집과 승인 표기를 묶되 동음이의어는 제외한다."""
     if not isinstance(config, AppConfig) or not config.correction_memory.enabled:
         return ()
-    groups: list[tuple[str, ...]] = [
-        (p.term, p.alias)
+    rules = {
+        (p.term, p.alias): p
         for p in _active(config, [topic])
-        if not p.scope or _word(p.scope).search(topic)
-    ]
+        if not p.scope
+        or all(
+            _in_scope(p, topic, match.start())
+            for name in (p.alias, p.term)
+            for match in _word(name).finditer(topic)
+        )
+    }
+    groups: list[tuple[str, ...]] = list(rules)
     try:
         groups.extend(
             (item.term, *item.aliases)
@@ -506,32 +882,75 @@ def topic_spellings(config: AppConfig, topic: str) -> Spellings:
     for group in groups:
         for name in group:
             owners[name.casefold()].add(group[0].casefold())
-    matches: dict[tuple[str, str], None] = {}
+    matches: dict[tuple[str, str], SpellingLink] = {}
     for group in groups:
+        rule = rules.get((group[0], group[1])) if len(group) == 2 else None
         safe = [name for name in group if len(owners[name.casefold()]) == 1 and _safe_name(name)]
         for form in safe:
             if not _word(form).search(topic):
                 continue
             for variant in safe:
-                if variant.casefold() != form.casefold() and not _word(variant).search(topic):
-                    matches[form, variant] = None
-    return tuple(matches)[: config.correction_memory.max_hints_per_batch]
+                if (
+                    variant.casefold() != form.casefold()
+                    and not _word(variant).search(topic)
+                    and all(
+                        allows_context(
+                            form,
+                            variant,
+                            topic,
+                            m.start(),
+                            lookup=True,
+                            keep_cues=rule.keep_cues if rule else frozenset(),
+                        )
+                        for m in _word(form).finditer(topic)
+                    )
+                ):
+                    matches[form, variant] = SpellingLink(
+                        form,
+                        variant,
+                        rule.scope if rule else "",
+                        rule.cues if rule else frozenset(),
+                        rule.keep_cues if rule else frozenset(),
+                        manual=rule is None,
+                    )
+    return tuple(matches.values())[: config.correction_memory.max_hints_per_batch]
+
+
+def topic_spellings(config: AppConfig, topic: str) -> tuple[tuple[str, str], ...]:
+    """표기쌍만 조회하는 호출자에게 기존 형식을 제공한다."""
+    return tuple((link.form, link.variant) for link in spelling_links(config, topic))
 
 
 def as_queried(text: str, spelling: Spellings) -> str:
     """대조할 때만 표기를 통일한다. 인용은 원문 객체에서 가져온다."""
-    for form, other in sorted(spelling, key=lambda pair: -len(pair[1])):
-        text = _word(other).sub(form, text)
+    edits: list[tuple[int, int, str]] = []
+    for link in sorted(spelling, key=lambda item: -len(item.variant)):
+        for match in _word(link.variant).finditer(text):
+            if not _in_scope(link, text, match.start()) or not allows_context(
+                link.form,
+                link.variant,
+                text,
+                match.start(),
+                scoped=bool(link.scope),
+                cues=link.cues,
+                keep_cues=link.keep_cues,
+                lookup=link.manual,
+            ):
+                continue
+            if not any(a < match.end() and b > match.start() for a, b, _ in edits):
+                edits.append((match.start(), match.end(), link.form))
+    for start, end, form in sorted(edits, reverse=True):
+        text = text[:start] + form + text[end:]
     return text
 
 
 def alternate_topic(config: AppConfig, topic: str) -> tuple[str, str, str] | None:
     """일반 주제 질문에 대한 단일 대체 표현."""
-    matches = topic_spellings(config, topic)
+    matches = spelling_links(config, topic)
     if len(matches) != 1:
         return None
-    ((old, new),) = matches
-    return _word(old).sub(new, topic), old, new
+    link = matches[0]
+    return link.alternate(topic), link.form, link.variant
 
 
 def correction_plan(
@@ -539,11 +958,19 @@ def correction_plan(
 ) -> tuple[list[str], list[Pattern]]:
     """승인 시 선택한 참고용과 직접 적용용을 분리해 한 실행 동안 고정한다."""
     approved = _active(config, (t for batch in batches for t in batch), exclude=meeting_id)
+    # 배치 크기나 무관한 다른 발화에 따라 한 문장의 직접 교정 여부가 달라지지 않게 한다.
     rules = [p for p in approved if p.automatic]
-    hints = [(_word(p.alias), f"- {p.alias} → {p.term}") for p in approved if not p.automatic]
+    hints = [p for p in approved if not p.automatic]
     result = []
     for texts in batches:
-        matches = [hint for pattern, hint in hints if any(pattern.search(t) for t in texts)]
+        matches = []
+        for p in hints:
+            occurrences = [(t, m.start()) for t in texts for m in _word(p.alias).finditer(t)]
+            if occurrences and all(
+                allows_context(p.alias, p.term, t, pos, cues=p.cues, keep_cues=p.keep_cues)
+                for t, pos in occurrences
+            ):
+                matches.append(f"- {p.alias} → {p.term}")
         if not matches:
             result.append("")
             continue
@@ -559,22 +986,101 @@ def correction_hints(config: AppConfig, meeting_id: str, batches: list[list[str]
     return correction_plan(config, meeting_id, batches)[0]
 
 
+def _clause_key(rule: Pattern, text: str, pos: int) -> str:
+    """같은 단어들을 재배열한 다른 절에 판정이 넘어가지 않게 표기만 통일한다."""
+    clause = local_clause(text, pos).strip()
+    return _digest(_word(rule.alias).sub(rule.term, clause), text.rstrip().endswith(("?", "？")))
+
+
+def _eligible(rule: Pattern, text: str, pos: int) -> bool:
+    related = (
+        bool(rule.semantic_contexts) and _clause_key(rule, text, pos) in rule.semantic_contexts
+    )
+    return _in_scope(rule, text, pos) and allows_context(
+        rule.alias,
+        rule.term,
+        text,
+        pos,
+        scoped=bool(rule.scope),
+        semantic=related,
+        cues=rule.cues,
+        keep_cues=rule.keep_cues,
+    )
+
+
+def uncertain_occurrences(rules: list[Pattern], texts: list[str]) -> dict[str, dict[str, str]]:
+    """근거가 모자란 첫 사례만 원음 확인으로 넘긴다. 명시적인 다른 분야는 건너뛴다."""
+    checks: dict[str, dict[str, str]] = {}
+    for rule in rules:
+        if rule.scope or not rule.automatic or rule.status != "active":
+            continue
+        word = _word(rule.alias)
+        for i, text in enumerate(texts):
+            if any(
+                m[0] == rule.alias
+                and not _eligible(rule, text, m.start())
+                and allows_context(
+                    rule.alias, rule.term, text, m.start(), lookup=True, keep_cues=rule.keep_cues
+                )
+                for m in word.finditer(text)
+            ):
+                checks.setdefault(str(i), {})[_digest(rule.alias.casefold())] = rule.key
+                break
+    return checks
+
+
+def _positions(rule: Pattern, text: str) -> list[tuple[int, bool]]:
+    """원래 맞았던 표기와 오인식이 섞인 경우에도 등장 순서를 비교한다."""
+    same = rule.alias.casefold() == rule.term.casefold()
+    return sorted(
+        (m.start(), correct)
+        for form, correct in ((rule.alias, False), (rule.term, True))
+        for m in _word(form).finditer(text)
+        if not same or m[0] == form
+    )
+
+
+def blocked_context_change(rules: list[Pattern], original: str, candidate: str) -> bool:
+    """모델이 먼저 바꾼 표기도 원문의 같은 위치와 결과 양쪽에서 문맥을 확인한다."""
+    if original == candidate:
+        return False
+    for rule in rules:
+        if not rule.automatic or rule.status != "active":
+            continue
+        alias, term = _word(rule.alias), _word(rule.term)
+        if not alias.search(original) or not term.search(candidate):
+            continue
+        before, after = _positions(rule, original), _positions(rule, candidate)
+        if len(before) != len(after):
+            if sum(ok for _, ok in after) > sum(ok for _, ok in before):
+                return True
+            continue
+        for (i, was_term), (j, is_term) in zip(before, after, strict=True):
+            if (
+                not was_term
+                and is_term
+                and (not _eligible(rule, original, i) or not _eligible(rule, candidate, j))
+            ):
+                return True
+    return False
+
+
 def apply_verified(rules: list[Pattern], original: str, text: str) -> str:
     """원음 검수와 직접 적용 승인이 모두 있는 정확한 일치만 한 번 바꾼다."""
     edits: list[tuple[int, int, str]] = []
     for rule in rules:
         if not rule.automatic or rule.status != "active":
             continue
-        if rule.scope and not (
-            _word(rule.scope).search(original) and _word(rule.scope).search(text)
-        ):
-            continue
         token = _word(rule.alias)
         real = list(token.finditer(original))
         current = list(token.finditer(text))
         if not real or len(real) != len(current):
             continue
-        for match in current:
+        for raw, match in zip(real, current, strict=True):
+            if not _eligible(rule, original, raw.start()) or not _eligible(
+                rule, text, match.start()
+            ):
+                continue
             if match[0] != rule.alias or any(
                 a < match.end() and b > match.start() for a, b, _ in edits
             ):
